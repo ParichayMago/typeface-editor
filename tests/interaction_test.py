@@ -678,6 +678,23 @@ def test_save(s):
                after.knob())
     check_true("a reopened glyph has nothing to save", s.title() == "glyph-A.glyph — glyph editor", s.title())
 
+    # The preview strip of a reopened glyph still follows the slider. The
+    # knob is held from where it was restored, out to each end.
+    reopened_ink = sum(after.preview_ink()[:4])
+    s.slide(after.knob() / (s.width - 1))
+    s.xdotool("mousedown", "1")
+    s.slide(1.0)
+    dragged_heavy = s.shot()
+    s.slide(0.0)
+    dragged_light = s.shot()
+    s.xdotool("mouseup", "1")
+    heavy_ink = sum(dragged_heavy.preview_ink()[:4])
+    light_ink = sum(dragged_light.preview_ink()[:4])
+    check_true("reopened: the preview thickens as the slider is dragged towards heavy",
+               heavy_ink > 1.05 * reopened_ink, "%s, was %s" % (heavy_ink, reopened_ink))
+    check_true("reopened: and thins as it is dragged towards light",
+               light_ink < 0.9 * reopened_ink, "%s, was %s" % (light_ink, reopened_ink))
+
     # Both masters came back, not just the blend: each end shows what the
     # edits left there.
     s.key("Home")
@@ -687,6 +704,8 @@ def test_save(s):
     check_not("light: the dragged corner moved it", light.at(50, 40), BACKGROUND)
     check_not("heavy: the dragged corner moved it", heavy.at(50, 40), BACKGROUND)
     check_true("the masters still differ", light.canvas() != heavy.canvas())
+    check_true("reopened: dragging the slider to an end previews that master",
+               dragged_light.preview() == light.preview() and dragged_heavy.preview() == heavy.preview())
     check_true("moving the slider is a change to save", s.title().startswith("• "), s.title())
 
     # From now on Ctrl+S writes the same file without asking.
