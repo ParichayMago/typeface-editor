@@ -495,6 +495,42 @@ static void test_document_keeps_view_box_and_fill_rule(void)
     blend_free(blend);
 }
 
+static void test_document_keeps_the_preview_word(void)
+{
+    Blend *blend = blend_of(NULL, NULL);
+    GError *error = NULL;
+
+    /* A blend starts with no word, and its document does not mention one. */
+    g_assert_null(blend->preview);
+    char *text = blend_serialize(blend);
+    g_assert_null(strstr(text, "preview="));
+    Blend *restored = blend_parse(text, &error);
+    g_assert_no_error(error);
+    g_assert_null(restored->preview);
+    blend_free(restored);
+    g_free(text);
+
+    /* Whatever can be typed comes back as it was: spaces at either end,
+     * letters beyond ASCII and the marks the document's own syntax uses. */
+    const char *words[] = {"HELLO", "  two  words ", "\303\205ngstr\303\266m", "a=b;[c]#d\\n"};
+    for (gsize k = 0; k < G_N_ELEMENTS(words); k++) {
+        blend_set_preview(blend, words[k]);
+        text = blend_serialize(blend);
+        restored = blend_parse(text, &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(restored->preview, ==, words[k]);
+        assert_same_outline(restored->light, blend->light);
+        assert_same_outline(restored->heavy, blend->heavy);
+        blend_free(restored);
+        g_free(text);
+    }
+
+    /* An empty word is no word. */
+    blend_set_preview(blend, "");
+    g_assert_null(blend->preview);
+    blend_free(blend);
+}
+
 static void test_unusable_document_is_rejected(void)
 {
 #define TRIANGLE "M0 0 L4 0 L4 4 Z"
@@ -554,6 +590,7 @@ int main(int argc, char **argv)
     g_test_add_func("/blend/document-heavy-end-edit",
                     test_an_edit_at_the_heavy_end_is_saved_in_the_heavy_master_alone);
     g_test_add_func("/blend/document-view-box-and-fill-rule", test_document_keeps_view_box_and_fill_rule);
+    g_test_add_func("/blend/document-preview-word", test_document_keeps_the_preview_word);
     g_test_add_func("/blend/unusable-document", test_unusable_document_is_rejected);
     return g_test_run();
 }

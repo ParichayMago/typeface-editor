@@ -12,6 +12,7 @@ typedef struct {
     Glyph *heavy;
     Glyph *instance;
     double weight; /* 0 is the light master, 1 the heavy one */
+    char *preview; /* the word the editor's preview strip is showing, or NULL */
 } Blend;
 
 /* Starts from one outline: it is the light master, and the heavy master is
@@ -20,12 +21,18 @@ Blend *blend_new(const Glyph *light);
 void blend_free(Blend *blend);
 
 /* The whole blend as the text of a document (both masters, the view box,
- * the fill rule and the weight), and a blend rebuilt from such text. The
- * outlines and the weight read back exactly. */
+ * the fill rule, the weight and the preview's word), and a blend rebuilt
+ * from such text. The outlines, the weight and the word read back exactly.
+ * A document without a word, as all were once, reads back with none. */
 char *blend_serialize(const Blend *blend);
 Blend *blend_parse(const char *text, GError **error);
 
 void blend_set_weight(Blend *blend, double weight);
+
+/* Keeps a copy of the word the preview strip is showing, which has no part
+ * in the blend, so that it is saved and read back with it. NULL or an empty
+ * word is no word. */
+void blend_set_preview(Blend *blend, const char *word);
 
 /* Moves a point of the instance to target, changing the masters as little
  * as that takes: at either end of the weight range only that master moves,

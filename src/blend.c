@@ -230,10 +230,13 @@ char *blend_serialize(const Blend *blend)
     g_key_file_set_string(file, DOCUMENT_GROUP, "heavy", heavy);
     g_free(light);
     g_free(heavy);
+    if (blend->preview != NULL)
+        g_key_file_set_string(file, DOCUMENT_GROUP, "preview", blend->preview);
 
     g_key_file_set_comment(file, NULL, NULL,
                            " A glyph-editor document: the light and heavy masters of one glyph\n"
-                           " as SVG path data, and where the weight slider was left.",
+                           " as SVG path data, where the weight slider was left and, once one\n"
+                           " has been typed, the word in the preview strip.",
                            NULL);
     char *text = g_key_file_to_data(file, NULL, NULL);
     g_key_file_free(file);
@@ -328,6 +331,13 @@ Blend *blend_parse(const char *text, GError **error)
         blend->heavy = glyph_copy(blend->light);
         ok = read_master(file, "heavy", blend->heavy, error);
     }
+    if (ok) {
+        /* The word is only something to look at: a document with none, or
+         * with one that cannot be read, still opens. */
+        char *word = g_key_file_get_string(file, DOCUMENT_GROUP, "preview", NULL);
+        blend_set_preview(blend, word);
+        g_free(word);
+    }
     g_key_file_free(file);
 
     if (ok) {
@@ -358,7 +368,15 @@ void blend_free(Blend *blend)
     glyph_free(blend->light);
     glyph_free(blend->heavy);
     glyph_free(blend->instance);
+    g_free(blend->preview);
     g_free(blend);
+}
+
+void blend_set_preview(Blend *blend, const char *word)
+{
+    char *copy = word != NULL && *word != '\0' ? g_strdup(word) : NULL;
+    g_free(blend->preview);
+    blend->preview = copy;
 }
 
 void blend_set_weight(Blend *blend, double weight)

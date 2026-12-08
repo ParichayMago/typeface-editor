@@ -8,8 +8,9 @@
 #define DEFAULT_GLYPH "fixtures/glyph-A.svg"
 #define CANVAS_WIDTH 720   /* initial size; the canvas follows the window */
 #define CANVAS_HEIGHT 720
-#define PREVIEW_LENGTH 4   /* the preview string is the glyph this many times: AAAA */
-#define PREVIEW_HEIGHT 72  /* height of the preview strip, in pixels */
+#define PREVIEW_UNTYPED "AAAA" /* what the preview sets until a word is typed: the glyph four times */
+#define PREVIEW_SPACE (1.0 / 3) /* a space in the preview's text, as a share of the glyph's width */
+#define PREVIEW_HEIGHT 160 /* height of the preview strip, in pixels */
 #define PREVIEW_MARGIN 10.0 /* space kept around the preview string, in pixels */
 #define MARGIN 48.0        /* space kept around the glyph's viewBox, in pixels */
 #define HANDLE_HALF 4.5    /* half the side of a corner handle */
@@ -28,6 +29,9 @@ typedef struct {
     GtkWidget *window;
     GtkWidget *area;
     GtkWidget *preview;
+    GtkWidget *preview_text;  /* what is typed here is set in the preview strip */
+    char *preview_word;       /* that text as it stood when it was last added to, or NULL */
+    glong preview_length;     /* how many characters the text had before its latest change */
     GtkWidget *slider;        /* sets the weight */
     GtkWidget *weight_value;  /* the weight as a number that can be typed over */
 
@@ -83,7 +87,8 @@ static void update_title(Editor *ed)
     g_free(name);
 }
 
-/* Call with TRUE after any change to the masters or the weight. */
+/* Call with TRUE after any change to the masters, the weight or the
+ * preview's word. */
 static void set_modified(Editor *ed, gboolean modified)
 {
     if (ed->modified != modified) {
@@ -366,8 +371,35 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     return FALSE;
 }
 
-/* Sets a short string in the blend as it stands, at something like text
- * size. Each glyph takes the width of its view box, so the string shows how
+/* Whether the preview sets the glyph for a character of its text. The
+ * editor has the one glyph, so it stands for every letter typed: the strip
+ * then shows how the glyph spaces along a line with the text's length and
+ * word breaks. Marks that only join onto a letter set nothing more. */
+static gboolean preview_sets_glyph(gunichar c)
+{
+    return g_unichar_isgraph(c) && !g_unichar_ismark(c);
+}
+
+/* How far a character of the preview's text moves along the line, in widths
+ * of the glyph. */
+static double preview_advance(gunichar c)
+{
+    return preview_sets_glyph(c) ? 1.0 : g_unichar_isspace(c) ? PREVIEW_SPACE : 0.0;
+}
+
+/* Whether text would put anything in the preview strip. */
+static gboolean preview_sets_any(const char *text)
+{
+    for (const char *p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+        if (preview_sets_glyph(g_utf8_get_char(p)))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* Sets a short string in the blend as it stands, large enough to judge the
+ * letterform by: the glyph once for every letter of what has been typed for
+ * it. Each glyph takes the width of its view box, so the string shows how
  * the glyph sits beside itself. */
 static gboolean on_draw_preview(GtkWidget *widget, cairo_t *cr, gpointer data)
 {
@@ -379,20 +411,33 @@ static gboolean on_draw_preview(GtkWidget *widget, cairo_t *cr, gpointer data)
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
 
+    const char *text = ed->blend->preview != NULL ? ed->blend->preview : PREVIEW_UNTYPED;
+    double line = 0; /* in widths of the glyph */
+    for (const char *p = text; *p != '\0'; p = g_utf8_next_char(p))
+        line += preview_advance(g_utf8_get_char(p));
+
+    /* As tall as the strip allows, or smaller for a line too long to fit
+     * across it at that size, and centred both ways. */
     View v;
     v.scale = MAX(height - 2 * PREVIEW_MARGIN, 1.0) / g->view_h;
-    v.off_y = PREVIEW_MARGIN - g->view_y * v.scale;
+    double room = MAX(width - 2 * PREVIEW_MARGIN, 1.0);
+    if (line * g->view_w * v.scale > room)
+        v.scale = room / (line * g->view_w);
+    v.off_y = (height - g->view_h * v.scale) / 2 - g->view_y * v.scale;
     double advance = g->view_w * v.scale;
-    /* Centred, or from the left edge when the strip is too narrow. */
-    double left = MAX((width - PREVIEW_LENGTH * advance) / 2, PREVIEW_MARGIN);
+    double x = (width - line * advance) / 2;
 
     cairo_set_source_rgb(cr, 0.118, 0.129, 0.149);
-    for (int i = 0; i < PREVIEW_LENGTH; i++) {
-        v.off_x = left + i * advance - g->view_x * v.scale;
-        /* Filled one at a time, so that glyphs reaching past their view box
-         * overlap their neighbours instead of cancelling them out. */
-        trace_outline(cr, g, v);
-        cairo_fill(cr);
+    for (const char *p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if (preview_sets_glyph(c)) {
+            v.off_x = x - g->view_x * v.scale;
+            /* Filled one at a time, so that glyphs reaching past their view
+             * box overlap their neighbours instead of cancelling them out. */
+            trace_outline(cr, g, v);
+            cairo_fill(cr);
+        }
+        x += preview_advance(c) * advance;
     }
     return FALSE;
 }
@@ -402,8 +447,9 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
     Editor *ed = data;
     set_notice(ed, NULL);
     /* The canvas takes no keyboard focus, so a press on it has to end any
-     * typing in the weight's number itself, for Delete to be about corners. */
-    if (gtk_widget_is_focus(ed->weight_value))
+     * typing in the weight's number or the preview's text itself, for Delete
+     * to be about corners. */
+    if (gtk_widget_is_focus(ed->weight_value) || gtk_widget_is_focus(ed->preview_text))
         gtk_widget_grab_focus(ed->slider);
     if (event->type != GDK_BUTTON_PRESS || event->button != GDK_BUTTON_PRIMARY)
         return FALSE;
@@ -494,8 +540,8 @@ static gboolean on_leave(GtkWidget *widget, GdkEventCrossing *event, gpointer da
 static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer data)
 {
     Editor *ed = data;
-    /* Keys typed into the weight's number are its own. */
-    if (gtk_widget_is_focus(ed->weight_value))
+    /* Keys typed into the weight's number or the preview's text are their own. */
+    if (gtk_widget_is_focus(ed->weight_value) || gtk_widget_is_focus(ed->preview_text))
         return FALSE;
 
     switch (event->keyval) {
@@ -595,11 +641,55 @@ static gboolean on_weight_change_value(GtkRange *range, GtkScrollType scroll, gd
     return TRUE;
 }
 
-/* A click on the slider takes the notice away, as one on the canvas does. */
-static gboolean on_weight_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
+/* A click on the slider or the preview's text takes the notice away, as one
+ * on the canvas does. */
+static gboolean on_control_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
 {
     set_notice(data, NULL);
     return FALSE;
+}
+
+/* The strip follows the text as it is typed. The word it shows is saved
+ * with the glyph, so a different word is a change to save. */
+static void on_preview_text_changed(GtkEditable *editable, gpointer data)
+{
+    Editor *ed = data;
+    const char *text = gtk_entry_get_text(GTK_ENTRY(editable));
+    glong length = g_utf8_strlen(text, -1);
+    /* Text that has just grown is a word being typed, and the one to go
+     * back to when the box is emptied. Text that has shrunk is on its way
+     * to being cleared: it is shown, but it is not a word to keep. */
+    if (length > ed->preview_length && preview_sets_any(text)) {
+        g_free(ed->preview_word);
+        ed->preview_word = g_strdup(text);
+    }
+    ed->preview_length = length;
+
+    /* A box that has been emptied, or holds only spaces, has nothing to
+     * set: the last word typed stays up until there is another. */
+    const char *shown = preview_sets_any(text) ? text : ed->preview_word;
+    if (g_strcmp0(shown, ed->blend->preview) != 0) {
+        blend_set_preview(ed->blend, shown);
+        set_modified(ed, TRUE);
+        gtk_widget_queue_draw(ed->preview);
+    }
+}
+
+/* Enter hands the keyboard back to the slider; the text stays. */
+static void on_preview_text_activate(GtkEntry *entry, gpointer data)
+{
+    Editor *ed = data;
+    gtk_widget_grab_focus(ed->slider);
+}
+
+/* And so does Escape. */
+static gboolean on_preview_text_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Editor *ed = data;
+    if (event->keyval != GDK_KEY_Escape)
+        return FALSE;
+    gtk_widget_grab_focus(ed->slider);
+    return TRUE;
 }
 
 /* The first click on the weight's number selects it all, so that typing
@@ -817,6 +907,18 @@ int main(int argc, char **argv)
     gtk_widget_set_size_request(ed.preview, -1, PREVIEW_HEIGHT);
     g_signal_connect(ed.preview, "draw", G_CALLBACK(on_draw_preview), &ed);
 
+    ed.preview_text = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ed.preview_text), "Type a word: the strip sets the glyph for each of its letters");
+    gtk_widget_set_tooltip_text(ed.preview_text, "Preview text");
+    atk_object_set_name(gtk_widget_get_accessible(ed.preview_text), "Preview text");
+    g_signal_connect(ed.preview_text, "changed", G_CALLBACK(on_preview_text_changed), &ed);
+    g_signal_connect(ed.preview_text, "activate", G_CALLBACK(on_preview_text_activate), &ed);
+    g_signal_connect(ed.preview_text, "key-press-event", G_CALLBACK(on_preview_text_key), &ed);
+    g_signal_connect(ed.preview_text, "button-press-event", G_CALLBACK(on_control_press), &ed);
+    /* A saved glyph opens with its word back in the box, as if just typed. */
+    if (ed.blend->preview != NULL)
+        gtk_entry_set_text(GTK_ENTRY(ed.preview_text), ed.blend->preview);
+
     GtkWidget *weight = ed.slider = gtk_scale_new(
         GTK_ORIENTATION_HORIZONTAL,
         gtk_adjustment_new(ed.blend->weight, 0.0, 1.0, 0.01, 0.1, 0.0));
@@ -825,7 +927,7 @@ int main(int argc, char **argv)
     atk_object_set_name(gtk_widget_get_accessible(weight), "Weight");
     g_signal_connect(weight, "change-value", G_CALLBACK(on_weight_change_value), &ed);
     g_signal_connect(weight, "value-changed", G_CALLBACK(on_weight_changed), &ed);
-    g_signal_connect(weight, "button-press-event", G_CALLBACK(on_weight_press), &ed);
+    g_signal_connect(weight, "button-press-event", G_CALLBACK(on_control_press), &ed);
 
     /* Just wide enough for a weight, with digits of one width, so the
      * number stays put as it changes. */
@@ -853,6 +955,11 @@ int main(int argc, char **argv)
     gtk_widget_set_tooltip_text(masters, "Show the outlines of the light and heavy masters");
     g_signal_connect(masters, "toggled", G_CALLBACK(on_masters_toggled), &ed);
 
+    GtkWidget *text_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    g_object_set(text_row, "margin", 10, "margin-start", 16, "margin-end", 16, NULL);
+    gtk_box_pack_start(GTK_BOX(text_row), gtk_label_new("Preview"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(text_row), ed.preview_text, TRUE, TRUE, 0);
+
     GtkWidget *weight_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     g_object_set(weight_row, "margin", 10, "margin-start", 16, "margin-end", 16, NULL);
     gtk_box_pack_start(GTK_BOX(weight_row), gtk_label_new("Light"), FALSE, FALSE, 0);
@@ -862,12 +969,17 @@ int main(int argc, char **argv)
     gtk_box_pack_start(GTK_BOX(weight_row), masters, FALSE, FALSE, 0);
 
     GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_box_pack_start(GTK_BOX(layout), ed.area, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(layout), text_row, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(layout), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(layout), ed.preview, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(layout), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(layout), ed.area, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(layout), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(layout), weight_row, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(window), layout);
+    /* The keyboard starts with the slider, not with the first control down
+     * the window, the preview's text. */
+    gtk_widget_grab_focus(ed.slider);
 
     /* Size the window so the canvas starts out at its intended size. */
     gtk_widget_show_all(layout);
@@ -881,5 +993,6 @@ int main(int argc, char **argv)
     blend_free(ed.blend);
     g_free(ed.document_path);
     g_free(ed.source_path);
+    g_free(ed.preview_word);
     return 0;
 }

@@ -24,11 +24,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EDITOR = os.path.join(ROOT, "build", "glyph-editor")
 FIXTURES = os.path.join(ROOT, "fixtures")
 
-# Mirrors the layout in src/main.c. The canvas fills the window above the
-# preview strip and the weight slider's row, and the 160x180 viewBox is
-# fitted into the canvas with a 48 px margin and centred. The preview strip
-# sets the glyph four times, each as wide as the viewBox and as tall as the
-# strip less a 10 px margin, centred as a line.
+# Mirrors the layout in src/main.c. From the top of the window: the row the
+# preview's text is typed in, the preview strip, the canvas, which takes the
+# height that is left, and the weight slider's row. The 160x180 viewBox is
+# fitted into the canvas with a 48 px margin and centred. With nothing typed
+# the preview strip sets the glyph four times, each as wide as the viewBox
+# and as tall as the strip less a 10 px margin, centred as a line.
 VIEW_W, VIEW_H, MARGIN = 160.0, 180.0, 48.0
 PREVIEW_LENGTH, PREVIEW_MARGIN = 4, 10.0
 # The notice that says why Delete was refused is a dark strip centred along
@@ -101,7 +102,7 @@ class Session:
         self.name = name
         read_fd, write_fd = os.pipe()
         self.xvfb = subprocess.Popen(
-            ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1000x900x24", "-nolisten", "tcp"],
+            ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1000x1100x24", "-nolisten", "tcp"],
             pass_fds=[write_fd],
             stderr=subprocess.DEVNULL,
         )
@@ -133,9 +134,10 @@ class Session:
         self.slider_x = None
         self.settle()
 
-        # Down the window's left edge, the canvas is the run of plain
-        # background at the top and the preview strip is the run of white
-        # under it. The slider's row is what is left.
+        # Down the window's left edge, the row the preview's text is typed
+        # in is plain, the preview strip is the run of white under it, the
+        # canvas is the run of its background under that, and the slider's
+        # row is what is left.
         first = self.shot()
 
         def run(start, colour):
@@ -144,31 +146,56 @@ class Session:
                 end += 1
             return end
 
-        canvas_height = run(0, BACKGROUND)
-        preview_top = canvas_height
-        while preview_top < self.height and first.pixel(self.x + 2, self.y + preview_top) != PAPER:
-            preview_top += 1
+        def find(start, colour):
+            while start < self.height and first.pixel(self.x + 2, self.y + start) != colour:
+                start += 1
+            return start
+
+        preview_top = find(0, PAPER)
         preview_bottom = run(preview_top, PAPER)
-        if not 200 < canvas_height <= preview_top < preview_bottom < self.height:
+        canvas_top = find(preview_bottom, BACKGROUND)
+        canvas_bottom = run(canvas_top, BACKGROUND)
+        canvas_height = canvas_bottom - canvas_top
+        if not 20 < preview_top < preview_bottom <= canvas_top < canvas_top + 200 < canvas_bottom < self.height:
             raise RuntimeError(
-                "could not find the canvas, the preview strip and the slider (rows %d, %d, %d of %d)"
-                % (canvas_height, preview_top, preview_bottom, self.height)
+                "could not find the preview strip, the canvas and the slider (rows %d, %d, %d, %d of %d)"
+                % (preview_top, preview_bottom, canvas_top, canvas_bottom, self.height)
             )
-        if preview_top - canvas_height > 4:
-            raise RuntimeError("the preview strip is not directly under the canvas")
+        if canvas_top - preview_bottom > 4:
+            raise RuntimeError("the preview strip is not directly above the canvas")
         self.preview_top, self.preview_bottom = preview_top, preview_bottom
         self.scale = min((self.width - 2 * MARGIN) / VIEW_W, (canvas_height - 2 * MARGIN) / VIEW_H)
         self.off_x = (self.width - VIEW_W * self.scale) / 2
-        self.off_y = (canvas_height - VIEW_H * self.scale) / 2
-        self.canvas_height = canvas_height
-        self.slider_y = self.y + (preview_bottom + self.height) // 2
+        self.off_y = canvas_top + (canvas_height - VIEW_H * self.scale) / 2
+        self.canvas_top, self.canvas_height = canvas_top, canvas_height
+
+        # The text's box is the stretch of window rows above the strip that
+        # are drawn on; the line over the strip is too thin to count.
+        plain = first.pixel(self.x + 2, self.y + self.height - 2)
+
+        def drawn(row):
+            return any(first.pixel(self.x + x, self.y + row) != plain for x in range(self.width))
+
+        text_top = 0
+        while text_top < preview_top and not all(drawn(row) for row in range(text_top, text_top + 8)):
+            text_top += 1
+        text_bottom = text_top
+        while text_bottom < preview_top and drawn(text_bottom):
+            text_bottom += 1
+        if not 0 < text_top < text_bottom < preview_top - 1:
+            raise RuntimeError(
+                "could not find the preview's text above the strip (rows %d, %d of %d)"
+                % (text_top, text_bottom, preview_top)
+            )
+        self.text_x = self.x + self.width // 2
+        self.text_y = self.y + (text_top + text_bottom) // 2
+        self.slider_y = self.y + (canvas_bottom + self.height) // 2
 
         # The slider's row ends with "Heavy", the weight's number and the
         # Masters button, each after a gap. The number's part of the row is
         # all that lies between the other two, so that it holds the number
         # however wide it is.
-        self.readout_top = preview_bottom + 4
-        plain = first.pixel(self.x + 2, self.slider_y)
+        self.readout_top = canvas_bottom + 4
 
         def inked(x):
             return any(
@@ -396,6 +423,17 @@ class Session:
             self.xdotool("key", then)
         self.rest()
 
+    def type_preview(self, text, then=None):
+        """Clicks the preview's text, types at the end of what is there, and
+        presses a key if one is given."""
+        self.xdotool("mousemove", str(self.text_x), str(self.text_y))
+        self.xdotool("click", "1")
+        if text:
+            self.xdotool("type", "--delay", "20", text)
+        if then:
+            self.xdotool("key", then)
+        self.rest()
+
     def drag(self, start, end, release=True, steps=8):
         self.move(*start)
         self.xdotool("mousedown", "1")
@@ -438,7 +476,7 @@ class Shot:
         s = self.session
         return [
             bytes(self.pixels[(s.y + row) * self.stride + s.x * self.channels :][: s.width * self.channels])
-            for row in range(s.canvas_height)
+            for row in range(s.canvas_top, s.canvas_top + s.canvas_height)
         ]
 
     def preview(self):
@@ -462,6 +500,19 @@ class Shot:
                     cell = int((x + 0.5 - left) // advance)
                     ink[cell if 0 <= cell < PREVIEW_LENGTH else PREVIEW_LENGTH] += 1
         return ink
+
+    def preview_runs(self):
+        """Where along the preview strip the glyphs are: the first and last
+        window x of each run of columns with ink in them."""
+        s = self.session
+        runs = []
+        for x in range(s.width):
+            if any(self.pixel(s.x + x, s.y + y)[0] < 128 for y in range(s.preview_top, s.preview_bottom)):
+                if runs and runs[-1][1] == x - 1:
+                    runs[-1][1] = x
+                else:
+                    runs.append([x, x])
+        return runs
 
     def crossings(self, gy, gx_from, gx_to, ground):
         """Screen x of every pixel along a row, between two positions given in
@@ -489,7 +540,7 @@ class Shot:
         s = self.session
 
         def dark(x):
-            return all(abs(a - b) <= 6 for a, b in zip(self.pixel(x, s.y + NOTICE_ROW), FILL))
+            return all(abs(a - b) <= 6 for a, b in zip(self.pixel(x, s.y + s.canvas_top + NOTICE_ROW), FILL))
 
         left = right = s.x + s.width // 2
         if not dark(left):
@@ -1042,6 +1093,15 @@ def saved_weight(path):
     return None
 
 
+def saved_preview(path):
+    """The preview's word in a saved glyph, or None when it has none."""
+    with open(path) as saved:
+        for line in saved:
+            if line.startswith("preview="):
+                return line.split("=", 1)[1].rstrip("\n")
+    return None
+
+
 def path_points(data):
     """The corners of path data made only of M, L and Z, as (x, y) pairs."""
     numbers = [float(word.lstrip("ML")) for word in data.split() if word != "Z"]
@@ -1381,12 +1441,165 @@ def test_end_weights(s):
                saved_master(saved, "light") == light, saved_master(saved, "light"))
 
 
+def test_preview_text(s):
+    apex = (67, 18)            # the top-left corner
+    under_apex = (64, 40)      # in the left leg, under it
+
+    def widths(runs):
+        return [last - first + 1 for first, last in runs]
+
+    def gaps(runs):
+        return [b[0] - a[1] - 1 for a, b in zip(runs, runs[1:])]
+
+    first = s.shot()
+    four = first.preview_runs()
+    check_true("with nothing typed the strip sets the A four times", len(four) == 4, four)
+
+    # A corner is selected throughout, for Delete to remove if the keys typed
+    # into the text were taken to be about the canvas.
+    s.click(*apex)
+    s.rest()
+    selected = s.shot()
+    s.type_preview("HELLO")
+    typed = s.shot()
+    runs = typed.preview_runs()
+    check_true("typing a word sets the A once for each of its letters", len(runs) == 5, runs)
+    check_true("each as wide as before, and as far apart",
+               all(abs(w - widths(four)[0]) <= 1 for w in widths(runs))
+               and all(abs(g - gaps(four)[0]) <= 1 for g in gaps(runs)),
+               [widths(runs), gaps(runs), widths(four), gaps(four)])
+    check_true("centred", len(runs) == 5 and abs((runs[0][0] + runs[-1][1]) / 2 - s.width / 2) <= 2, runs)
+    check_true("the word is saved with the glyph, so typing one is a change to save",
+               s.title() == "\u2022 Untitled, from glyph-A.svg \u2014 glyph editor", s.title())
+    check_true("and the canvas is as it was", typed.canvas() == selected.canvas())
+
+    s.type_preview("S")
+    longer = s.shot().preview_runs()
+    check_true("the strip follows each letter typed", len(longer) == 6, longer)
+    s.type_preview("", then="BackSpace")
+    shorter = s.shot()
+    check_true("Backspace in the text takes back a letter", shorter.preview() == typed.preview())
+    check_true("and leaves the selected corner alone", shorter.canvas() == selected.canvas())
+
+    # Enter hands the keyboard back to the slider, and the word stays to be
+    # looked at as the weight changes.
+    s.type_preview("", then="Return")
+    s.key("End")
+    heavy = s.shot()
+    heavy_runs = heavy.preview_runs()
+    check_true("Enter in the text hands the keyboard back to the slider",
+               s.along(heavy.knob()) > 0.98, s.along(heavy.knob()))
+    check_true("the word is set in the heavy blend, with less space between its letters",
+               sum(widths(heavy_runs)) > sum(widths(runs)) + 10
+               and heavy_runs[0][0] < runs[0][0] and heavy_runs[-1][1] > runs[-1][1],
+               [heavy_runs, runs])
+    s.key("Home")
+    check_true("and back in the light blend as it was", s.shot().preview() == typed.preview())
+
+    # The word follows a corner while it is dragged, with the button down.
+    s.drag(apex, (67, 2), release=False)
+    during = s.shot()
+    check_true("the word follows a corner while it is being dragged",
+               during.preview() != typed.preview() and len(during.preview_runs()) == 5,
+               during.preview_runs())
+    s.key("Escape")
+    s.xdotool("mouseup", "1")
+    s.rest()
+    check_true("Escape puts the corner back, in the word too", s.shot().preview() == typed.preview())
+
+    # A click on the canvas ends the typing: Delete is about corners again.
+    # A space in the text leaves a gap between the words.
+    s.type_preview(" ON")
+    s.click(*apex)
+    s.key("Delete")
+    s.rest()
+    deleted = s.shot()
+    runs = deleted.preview_runs()
+    between = gaps(runs)
+    check("after a click on the canvas Delete removes the corner", deleted.at(*under_apex), BACKGROUND)
+    check_true("and the text is all still there, with the corner gone from each A",
+               len(runs) == 7 and deleted.preview() != typed.preview(), runs)
+    check_true("with a gap where the space was typed",
+               len(between) == 6 and between[4] >= 2 * max(between[:4] + between[5:]), between)
+
+    # Emptying the box leaves the last word typed in the strip, until there
+    # is a new one.
+    def clear(*keys):
+        s.xdotool("mousemove", str(s.text_x), str(s.text_y))
+        s.xdotool("click", "1")
+        for key in keys:
+            s.xdotool("key", key)
+        s.rest()
+
+    clear("ctrl+a", "BackSpace")
+    check_true("with the box emptied the last word typed stays in the strip",
+               s.shot().preview() == deleted.preview())
+    s.type_preview(" ")
+    check_true("and stays through a space, which has nothing to set", s.shot().preview() == deleted.preview())
+    clear("ctrl+a", "BackSpace")
+
+    # A line too long to fit across the strip at full size is set smaller.
+    s.type_preview("HAMBURGEFONTS")
+    long_word = s.shot()
+    runs = long_word.preview_runs()
+    check_true("a new word takes the old one's place", len(runs) == 13, runs)
+    check_true("one too long for the strip is set smaller, so that all of it shows",
+               max(widths(runs)) < min(widths(four))
+               and runs[0][0] >= PREVIEW_MARGIN and runs[-1][1] < s.width - PREVIEW_MARGIN,
+               [runs, widths(four)])
+    check_true("still centred", abs((runs[0][0] + runs[-1][1]) / 2 - s.width / 2) <= 2, runs)
+
+    # Taking the word back a letter at a time shows each letter go, and at
+    # the last one the whole word is back.
+    clear("BackSpace")
+    check_true("Backspace still takes a letter out of the strip", len(s.shot().preview_runs()) == 12,
+               s.shot().preview_runs())
+    s.xdotool("key", "--repeat", "12", "--delay", "30", "BackSpace")
+    s.settle()
+    check_true("and with every letter taken back the whole word stays in the strip",
+               s.shot().preview() == long_word.preview())
+    s.type_preview("ON")
+    check_true("until the next one is typed", len(s.shot().preview_runs()) == 2, s.shot().preview_runs())
+
+    # The word is saved with the glyph, and is back when it is opened again:
+    # in the strip, and in the box to be typed over or added to.
+    s.type_preview(" A")
+    before = s.shot()
+    s.xdotool("key", "ctrl+s")
+    s.focus_dialog()
+    s.answer_dialog("Return")
+    saved = os.path.join(s.tmp, "glyph-A.glyph")
+    check_true("Ctrl+S writes the word in the strip to the glyph's file", saved_preview(saved) == "ON A",
+               saved_preview(saved))
+    check_true("leaving nothing to save", s.title() == "glyph-A.glyph \u2014 glyph editor", s.title())
+    s.request_close()
+    check_true("the saved glyph closes without asking", s.exited() == 0)
+    s.open(saved)
+    s.rest()
+    reopened = s.shot()
+    check_true("opening the glyph again brings the word back to the strip",
+               len(reopened.preview_runs()) == 3 and reopened.preview() == before.preview(),
+               reopened.preview_runs())
+    check_true("with nothing to save", s.title() == "glyph-A.glyph \u2014 glyph editor", s.title())
+    s.type_preview("S")
+    check_true("the word is back in the box too, to be added to", len(s.shot().preview_runs()) == 4,
+               s.shot().preview_runs())
+    check_true("which is a change to save", s.title().startswith("\u2022 "), s.title())
+
+    # A word taken out of the box stays in the strip, and is the one saved.
+    clear("ctrl+a", "BackSpace")
+    s.xdotool("key", "ctrl+s")
+    s.settle()
+    check_true("a word cleared from the box is still the one saved", saved_preview(saved) == "ON AS",
+               saved_preview(saved))
+
+
 def main():
     if not os.path.exists(EDITOR):
         sys.exit("build/glyph-editor is missing; run `make` first")
     fixtures = sorted(os.listdir(FIXTURES))
     scenarios = (test_drag, test_insert, test_delete, test_weight, test_number, test_save, test_heavy_only,
-                 test_end_weights)
+                 test_end_weights, test_preview_text)
     # Naming scenarios on the command line runs just those.
     for scenario in [s for s in scenarios if s.__name__ in sys.argv[1:]] or scenarios:
         print("# %s" % scenario.__name__, flush=True)
