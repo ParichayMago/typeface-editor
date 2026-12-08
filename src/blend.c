@@ -398,11 +398,24 @@ gsize blend_insert_point(Blend *blend, gsize edge, double t)
     return glyph_insert_point(blend->instance, edge, glyph_edge_point(blend->instance, edge, t));
 }
 
+GlyphNeed blend_need_for_point(const Blend *blend, gsize index)
+{
+    return glyph_need_for_point(blend->instance, index);
+}
+
 gboolean blend_delete_point(Blend *blend, gsize index)
 {
-    if (!glyph_delete_point(blend->light, index))
+    /* The outline on screen decides for both masters, so that they keep the
+     * same corners. */
+    if (blend_need_for_point(blend, index) != GLYPH_NEED_NONE)
         return FALSE;
-    glyph_delete_point(blend->heavy, index);
-    glyph_delete_point(blend->instance, index);
+    blend_remove_point(blend, index);
     return TRUE;
+}
+
+void blend_remove_point(Blend *blend, gsize index)
+{
+    glyph_remove_point(blend->light, index);
+    glyph_remove_point(blend->heavy, index);
+    glyph_remove_point(blend->instance, index);
 }

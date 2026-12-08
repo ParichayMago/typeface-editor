@@ -223,6 +223,69 @@ static void test_delete_point(void)
     glyph_free(glyph);
 }
 
+/* A triangle [0,3) around a triangular hole [3,6) with the proportions of
+ * the fixture's counter, whose sides do not divide evenly. */
+#define TRIANGLE_WITH_HOLE \
+    SVG("viewBox=\"0 0 200 200\"", "d=\"M0 190 L200 190 L100 0 Z M61 99 L99 99 L80 45 Z\"")
+
+static void test_delete_keeps_a_contour_off_one_line(void)
+{
+    const double along[] = {0.1, 0.3, 1.0 / 3, 0.5, 0.7};
+
+    /* A point added to one side of the hole lies on that side, give or take
+     * rounding. The corner opposite is then the only one off that line. */
+    for (gsize side = 3; side < 6; side++) {
+        for (gsize k = 0; k < G_N_ELEMENTS(along); k++) {
+            Glyph *glyph = parse_ok(TRIANGLE_WITH_HOLE);
+            gsize added = glyph_insert_point(glyph, side, glyph_edge_point(glyph, side, along[k]));
+            /* The hole is [3,7) now; the corner two on from the added point. */
+            gsize opposite = 3 + (added - 3 + 2) % 4;
+            GlyphPoint was = glyph->points[opposite];
+
+            g_assert_cmpint(glyph_need_for_point(glyph, opposite), ==, GLYPH_NEED_AREA);
+            g_assert_cmpint(glyph_need_for_point(glyph, added), ==, GLYPH_NEED_NONE);
+            g_assert_false(glyph_can_delete_point(glyph, opposite));
+            g_assert_false(glyph_delete_point(glyph, opposite));
+            g_assert_cmpuint(glyph->n_points, ==, 7);
+            assert_point(glyph, opposite, was.x, was.y);
+
+            /* The other corners leave a triangle, and the added point the hole as it was. */
+            for (gsize i = 3; i < 7; i++)
+                g_assert_true(glyph_can_delete_point(glyph, i) == (i != opposite));
+            g_assert_true(glyph_delete_point(glyph, added));
+            g_assert_cmpuint(glyph->n_points, ==, 6);
+            assert_point(glyph, 3, 61, 99);
+            assert_point(glyph, 4, 99, 99);
+            assert_point(glyph, 5, 80, 45);
+
+            glyph_free(glyph);
+        }
+    }
+}
+
+static void test_flat_contour_gives_up_its_spare_points(void)
+{
+    /* Four points in a row enclose nothing with or without any one of them. */
+    Glyph *glyph = parse_ok(SVG("viewBox=\"0 0 10 10\"", "d=\"M0 0 L4 2 L8 4 L2 1 Z\""));
+
+    for (gsize i = 0; i < 4; i++)
+        g_assert_true(glyph_can_delete_point(glyph, i));
+    g_assert_true(glyph_delete_point(glyph, 0));
+    g_assert_cmpuint(glyph->n_points, ==, 3);
+    for (gsize i = 0; i < 3; i++) {
+        g_assert_cmpint(glyph_need_for_point(glyph, i), ==, GLYPH_NEED_CORNERS);
+        g_assert_false(glyph_delete_point(glyph, i));
+    }
+
+    /* Taking a point back does not ask. */
+    glyph_remove_point(glyph, 1);
+    g_assert_cmpuint(glyph->n_points, ==, 2);
+    assert_point(glyph, 0, 4, 2);
+    assert_point(glyph, 1, 2, 1);
+
+    glyph_free(glyph);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -235,5 +298,7 @@ int main(int argc, char **argv)
     g_test_add_func("/glyph/nearest-edge", test_nearest_edge);
     g_test_add_func("/glyph/insert-point", test_insert_point);
     g_test_add_func("/glyph/delete-point", test_delete_point);
+    g_test_add_func("/glyph/delete-keeps-a-contour-off-one-line", test_delete_keeps_a_contour_off_one_line);
+    g_test_add_func("/glyph/flat-contour-gives-up-spare-points", test_flat_contour_gives_up_its_spare_points);
     return g_test_run();
 }

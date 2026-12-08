@@ -31,11 +31,68 @@ FIXTURES = os.path.join(ROOT, "fixtures")
 # strip less a 10 px margin, centred as a line.
 VIEW_W, VIEW_H, MARGIN = 160.0, 180.0, 48.0
 PREVIEW_LENGTH, PREVIEW_MARGIN = 4, 10.0
+# The notice that says why Delete was refused is a dark strip centred along
+# the top of the canvas, from 10 px down. This row crosses it above its text.
+NOTICE_ROW = 13
 
 BACKGROUND = (244, 242, 238)
 PAPER = (255, 255, 255)  # the preview strip
 FILL = (30, 33, 38)
 ACCENT = (37, 99, 235)  # a selected handle
+
+
+class Bells:
+    """Listens on a display for the bell, which the editor rings to refuse
+    something. Xvfb makes no sound, but tells XKB clients that ask."""
+
+    class Event(ctypes.Union):
+        class Xkb(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int),
+                ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p),
+                ("time", ctypes.c_ulong),
+                ("xkb_type", ctypes.c_int),
+            ]
+
+        _fields_ = [("xkb", Xkb), ("pad", ctypes.c_long * 24)]
+
+    USE_CORE_KEYBOARD = 0x100
+    BELL_NOTIFY = 8
+
+    def __init__(self, display):
+        self.x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+        self.x11.XkbOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XkbOpenDisplay.argtypes = [ctypes.c_char_p] + [ctypes.POINTER(ctypes.c_int)] * 5
+        self.x11.XkbSelectEvents.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+        self.x11.XPending.argtypes = [ctypes.c_void_p]
+        self.x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        event_base, error_base, reason = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        major, minor = ctypes.c_int(1), ctypes.c_int(0)
+        self.display = self.x11.XkbOpenDisplay(display.encode(), event_base, error_base, major, minor, reason)
+        mask = 1 << self.BELL_NOTIFY
+        if not self.display or not self.x11.XkbSelectEvents(self.display, self.USE_CORE_KEYBOARD, mask, mask):
+            raise RuntimeError("could not listen for the bell on display %s" % display)
+        # Bells are reported from when the display has the request.
+        self.x11.XSync(self.display, 0)
+        self.event_type = event_base.value
+
+    def count(self):
+        """How many times the bell has rung since the last call."""
+        rung = 0
+        event = self.Event()
+        while self.x11.XPending(self.display):
+            self.x11.XNextEvent(self.display, ctypes.byref(event))
+            if event.xkb.type == self.event_type and event.xkb.xkb_type == self.BELL_NOTIFY:
+                rung += 1
+        return rung
+
+    def close(self):
+        self.x11.XCloseDisplay(self.display)
 
 
 class Session:
@@ -56,6 +113,7 @@ class Session:
         # The memory backend keeps the file chooser's settings out of dconf.
         self.env = dict(os.environ, DISPLAY=":" + number, GDK_BACKEND="x11", GSETTINGS_BACKEND="memory")
         self.env.pop("WAYLAND_DISPLAY", None)
+        self.bells = Bells(self.env["DISPLAY"])
 
         self.svg = os.path.join(tmp, "glyph-A.svg")
         shutil.copy(os.path.join(FIXTURES, "glyph-A.svg"), self.svg)
@@ -205,6 +263,7 @@ class Session:
 
     def close(self):
         self.quit()
+        self.bells.close()
         self.xvfb.terminate()
         self.xvfb.wait()
 
@@ -239,6 +298,13 @@ class Session:
         self.xdotool("key", name)
         self.settle()
 
+    def hold(self, name, seconds):
+        """Keeps a key down long enough for it to repeat."""
+        self.xdotool("keydown", name)
+        time.sleep(seconds)
+        self.xdotool("keyup", name)
+        self.settle()
+
     def slide(self, fraction, steps=8):
         """Moves the pointer along the slider's row, to a fraction of the
         window's width. The ends of the row are beyond the ends of the track."""
@@ -269,7 +335,8 @@ class Session:
     def shot(self):
         self.shots += 1
         path = os.path.join(self.tmp, "shot%d.png" % self.shots)
-        subprocess.run(["scrot", "--overwrite", path], env=self.env, check=True, timeout=20)
+        # Silent, because scrot rings the bell as it takes a screenshot.
+        subprocess.run(["scrot", "--silent", "--overwrite", path], env=self.env, check=True, timeout=20)
         keep = os.environ.get("INTERACTION_TEST_SHOTS")
         if keep:
             os.makedirs(keep, exist_ok=True)
@@ -320,6 +387,23 @@ class Shot:
                     cell = int((x + 0.5 - left) // advance)
                     ink[cell if 0 <= cell < PREVIEW_LENGTH else PREVIEW_LENGTH] += 1
         return ink
+
+    def notice(self):
+        """How many pixels wide the notice at the top of the canvas is, or 0
+        when there is none."""
+        s = self.session
+
+        def dark(x):
+            return all(abs(a - b) <= 6 for a, b in zip(self.pixel(x, s.y + NOTICE_ROW), FILL))
+
+        left = right = s.x + s.width // 2
+        if not dark(left):
+            return 0
+        while left > s.x and dark(left - 1):
+            left -= 1
+        while right < s.x + s.width - 1 and dark(right + 1):
+            right += 1
+        return right - left + 1
 
     def knob(self):
         """Window x of the middle of the slider's knob: the one long run of
@@ -498,24 +582,102 @@ def test_delete(s):
     s.key("Delete")
     check("Delete does not move on to the next point", s.shot().at(*top), FILL)
 
+    # A point added partway along one of the counter's edges and deleted
+    # again leaves the counter as it was: still a hole, with nothing moved.
+    on_counter_edge = (93.3, 82.8)  # 30% of the way up its right-hand edge
+    s.move(150, 30)
+    s.settle()
+    before = s.shot()
+    s.click(*on_counter_edge)
+    added = s.shot()
+    check("clicking a counter edge inserts a selected point", added.at(*on_counter_edge), ACCENT)
+    check("the counter is still open with the point added", added.at(*counter), BACKGROUND)
+    s.key("Delete")
+    s.move(150, 30)
+    s.settle()
+    after = s.shot()
+    check("the counter is still open with the point deleted", after.at(*counter), BACKGROUND)
+    check("the crossbar under it is still filled", after.at(*crossbar), FILL)
+    check_true("adding and deleting a counter point changes nothing", after.canvas() == before.canvas())
+    check_true("nor the preview", after.preview() == before.preview())
+
     # The counter is a triangle: with a corner fewer it would enclose nothing.
     s.click(80, 45)
+    rung = s.bells.count()
+    check_true("the bell has not rung so far", rung == 0, "it rang %d times" % rung)
+    check_true("and there is no notice", s.shot().notice() == 0)
+    # The key is held down, so it repeats and is refused over and over. The
+    # bell rings as the notice goes up, and not again while it is showing.
+    s.hold("Delete", 1.2)
     s.key("Delete")
     after = s.shot()
+    rung = s.bells.count()
+    check_true("deleting a triangle's corner rings the bell once, however long the key is held",
+               rung == 1, "it rang %d times" % rung)
     check("a triangle keeps all three corners", after.at(*counter), BACKGROUND)
     check("the refused point stays selected", after.at(80, 45), ACCENT)
+    too_few = after.notice()
+    check_true("a notice says why the corner was not deleted", too_few > 100, too_few)
 
-    # With a fourth point on its lower edge the counter can spare its apex,
-    # which leaves it flat along y=99.
+    # The notice goes with the next click, here one on the slider's knob
+    # that leaves the slider where it is.
+    s.slide(after.knob() / (s.width - 1))
+    s.xdotool("click", "1")
+    s.settle()
+    after = s.shot()
+    check_true("a click on the slider clears the notice", after.notice() == 0, after.notice())
+    check("the click left the weight alone", after.at(*counter), BACKGROUND)
+
+    # A fourth point on its lower edge gives the counter a corner to spare,
+    # but not its apex: the three left would lie in a row along y=99 and
+    # enclose nothing.
+    on_lower_edge = (80, 98.3)  # just above that edge, inside a handle on it
     s.click(80, 99)
     s.click(80, 45)
     s.key("BackSpace")
     s.move(150, 30)
     s.settle()
     after = s.shot()
-    check("a contour with a point to spare gives one up", after.at(*counter), FILL)
+    rung = s.bells.count()
+    check_true("deleting the corner that keeps a contour open rings the bell", rung == 1, "it rang %d times" % rung)
+    check("the counter keeps its apex and stays open", after.at(*counter), BACKGROUND)
+    check("the refused apex stays selected", after.at(80, 45), ACCENT)
+    check_not("the point on the lower edge is still there", after.at(*on_lower_edge), BACKGROUND)
+    flat = after.notice()
+    check_true("a notice says why the apex was not deleted", flat > 100, flat)
+    check_true("and gives a different reason from the triangle's", flat != too_few, "%s and %s" % (flat, too_few))
+
+    # Pulled down into the crossbar, that point keeps the counter open
+    # without the apex, in the light master that is on screen.
+    old_counter = (80, 80)
+    new_counter = (80, 104)  # in the crossbar, above where the point is dropped
+    check("the crossbar is filled where the point will open it", after.at(*new_counter), FILL)
+    s.drag((80, 99), (80, 110))
+    check_true("a click on the canvas clears the notice", s.shot().notice() == 0)
+    s.click(80, 45)
+    s.key("BackSpace")
+    s.move(150, 30)
+    s.settle()
+    after = s.shot()
+    rung = s.bells.count()
+    check_true("a deletion that leaves the contour an area rings no bell", rung == 0, "it rang %d times" % rung)
+    check_true("and shows no notice", after.notice() == 0, after.notice())
+    check("a contour with a point to spare gives one up", after.at(*old_counter), FILL)
     check("the counter's apex handle is gone", after.at(80, 45), FILL)
+    check("what is left of the counter is still a hole", after.at(*new_counter), BACKGROUND)
     check("the shape is still filled", after.at(*stem), FILL)
+
+    # Only the outline on screen is asked. The heavy master never had the
+    # point pulled down, so there the counter is left flat.
+    s.slide(0.5)
+    s.xdotool("click", "1")
+    s.settle()
+    s.key("End")
+    s.move(150, 30)
+    s.settle()
+    heavy = s.shot()
+    check("heavy: the counter is left flat", heavy.at(80, 85), FILL)
+    check("heavy: the shape is still filled", heavy.at(*stem), FILL)
 
 
 def test_weight(s):

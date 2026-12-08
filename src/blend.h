@@ -39,7 +39,17 @@ void blend_restore_point(Blend *blend, gsize index, GlyphPoint light, GlyphPoint
  * returns the new point's index. */
 gsize blend_insert_point(Blend *blend, gsize edge, double t);
 
-/* Removes a point from both masters; see glyph_delete_point. */
+/* What the instance needs a point for; see glyph_need_for_point. The
+ * masters are not asked: a contour that can spare a point at the current
+ * weight may be left flat without it in a master away from that weight. */
+GlyphNeed blend_need_for_point(const Blend *blend, gsize index);
+
+/* Removes a point from both masters. When the instance needs it, nothing
+ * changes and the result is FALSE. */
 gboolean blend_delete_point(Blend *blend, gsize index);
+
+/* Removes a point from both masters without asking whether its contour can
+ * spare it: takes back a point from blend_insert_point. */
+void blend_remove_point(Blend *blend, gsize index);
 
 #endif

@@ -16,6 +16,10 @@
 #define HIT_RADIUS 11.0    /* how close the pointer must be to pick a handle */
 #define EDGE_RADIUS 6.0    /* how close the pointer must be to pick an edge */
 #define DRAG_THRESHOLD 3.0 /* pointer travel before a press becomes a drag */
+#define NOTICE_TOP 10.0    /* from the top of the canvas to the notice, in pixels */
+#define NOTICE_PAD_X 12.0  /* space around the notice's text, in pixels */
+#define NOTICE_PAD_Y 6.0
+#define NOTICE_RADIUS 6.0  /* of the notice's corners */
 #define DOCUMENT_SUFFIX ".glyph"
 #define NO_POINT ((gsize)-1)
 
@@ -34,6 +38,7 @@ typedef struct {
     double pointer_x, pointer_y;
 
     gsize selected;           /* the point Delete removes */
+    const char *notice;       /* why Delete was refused, shown until the next click */
     gsize hover;              /* handle under the pointer */
     gboolean hover_edge;      /* the pointer is over an edge, clear of any handle */
     gsize edge;               /* that edge */
@@ -151,6 +156,28 @@ static void queue_redraw(Editor *ed)
     gtk_widget_queue_draw(ed->preview);
 }
 
+/* Shows a line of text at the top of the canvas, or with NULL takes it away. */
+static void set_notice(Editor *ed, const char *text)
+{
+    if (ed->notice != text) {
+        ed->notice = text;
+        gtk_widget_queue_draw(ed->area);
+    }
+}
+
+/* Why Delete left a point in place, in a few words. */
+static const char *refusal_reason(GlyphNeed need)
+{
+    switch (need) {
+    case GLYPH_NEED_CORNERS:
+        return "Not deleted: a contour needs at least three corners.";
+    case GLYPH_NEED_AREA:
+        return "Not deleted: without this corner the contour would be flat.";
+    default:
+        return NULL;
+    }
+}
+
 static View editor_view(const Editor *ed)
 {
     const Glyph *g = ed->blend->instance;
@@ -241,6 +268,33 @@ static void draw_handle(cairo_t *cr, View v, GlyphPoint point, double half, gboo
     cairo_stroke(cr);
 }
 
+/* Sets the notice centred along the top of the canvas, in the margin above
+ * the glyph's view box. */
+static void draw_notice(GtkWidget *widget, cairo_t *cr, const char *text)
+{
+    PangoLayout *layout = gtk_widget_create_pango_layout(widget, text);
+    int text_w, text_h;
+    pango_layout_get_pixel_size(layout, &text_w, &text_h);
+
+    double w = text_w + 2 * NOTICE_PAD_X, h = text_h + 2 * NOTICE_PAD_Y;
+    double x = floor(MAX((gtk_widget_get_allocated_width(widget) - w) / 2, 0.0));
+    double y = NOTICE_TOP, r = NOTICE_RADIUS;
+
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2);
+    cairo_arc(cr, x + r, y + h - r, r, G_PI / 2, G_PI);
+    cairo_arc(cr, x + r, y + r, r, G_PI, 3 * G_PI / 2);
+    cairo_close_path(cr);
+    cairo_set_source_rgb(cr, 0.118, 0.129, 0.149);
+    cairo_fill(cr);
+
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_move_to(cr, x + NOTICE_PAD_X, y + NOTICE_PAD_Y);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
+}
+
 /* Adds the glyph's contours to the current path, ready to fill. */
 static void trace_outline(cairo_t *cr, const Glyph *g, View v)
 {
@@ -288,6 +342,9 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
                     i == ed->selected, 1.0);
     }
 
+    if (ed->notice != NULL)
+        draw_notice(widget, cr, ed->notice);
+
     return FALSE;
 }
 
@@ -325,6 +382,7 @@ static gboolean on_draw_preview(GtkWidget *widget, cairo_t *cr, gpointer data)
 static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
 {
     Editor *ed = data;
+    set_notice(ed, NULL);
     if (event->type != GDK_BUTTON_PRESS || event->button != GDK_BUTTON_PRIMARY)
         return FALSE;
     set_pointer(ed, event->x, event->y);
@@ -422,7 +480,7 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer dat
         if (ed->drag == NO_POINT)
             return FALSE;
         if (ed->drag_inserted) {
-            blend_delete_point(ed->blend, ed->drag);
+            blend_remove_point(ed->blend, ed->drag);
             ed->selected = NO_POINT;
         } else {
             blend_restore_point(ed->blend, ed->drag, ed->drag_origin_light, ed->drag_origin_heavy);
@@ -439,10 +497,17 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer dat
         if (ed->selected == NO_POINT)
             return FALSE;
         if (!blend_delete_point(ed->blend, ed->selected)) {
-            /* The contour is down to the fewest points that enclose an area. */
-            gtk_widget_error_bell(ed->area);
+            /* Without this point the contour would enclose nothing. The
+             * bell rings as the notice goes up, and not again for a held
+             * key's repeats or further presses while it is still showing. */
+            const char *reason = refusal_reason(blend_need_for_point(ed->blend, ed->selected));
+            if (ed->notice != reason) {
+                gtk_widget_error_bell(ed->area);
+                set_notice(ed, reason);
+            }
             return TRUE;
         }
+        set_notice(ed, NULL);
         ed->selected = NO_POINT;
         ed->drag = NO_POINT;
         set_modified(ed, TRUE);
@@ -459,9 +524,18 @@ static void on_weight_changed(GtkRange *range, gpointer data)
     Editor *ed = data;
     /* A held point is let go: it would no longer be under the pointer. */
     ed->drag = NO_POINT;
+    /* The notice is about the blend that was on screen. */
+    set_notice(ed, NULL);
     blend_set_weight(ed->blend, gtk_range_get_value(range));
     set_modified(ed, TRUE);
     refresh_hover(ed);
+}
+
+/* A click on the slider takes the notice away, as one on the canvas does. */
+static gboolean on_weight_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    set_notice(data, NULL);
+    return FALSE;
 }
 
 static gboolean on_save_shortcut(GtkAccelGroup *group, GObject *window, guint keyval,
@@ -623,6 +697,7 @@ int main(int argc, char **argv)
     gtk_widget_set_tooltip_text(weight, "Weight");
     atk_object_set_name(gtk_widget_get_accessible(weight), "Weight");
     g_signal_connect(weight, "value-changed", G_CALLBACK(on_weight_changed), &ed);
+    g_signal_connect(weight, "button-press-event", G_CALLBACK(on_weight_press), &ed);
 
     GtkWidget *weight_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     g_object_set(weight_row, "margin", 10, "margin-start", 16, "margin-end", 16, NULL);

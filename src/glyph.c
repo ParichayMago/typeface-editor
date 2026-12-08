@@ -439,13 +439,69 @@ gsize glyph_insert_point(Glyph *glyph, gsize edge, GlyphPoint point)
     return at;
 }
 
-gboolean glyph_delete_point(Glyph *glyph, gsize index)
+/* A point inserted on an edge is on it only to within rounding, so points
+ * count as being on one line when none is further from it than this
+ * fraction of the line's length. */
+#define FLAT_TOLERANCE 1e-9
+
+#define NO_POINT ((gsize)-1)
+
+/* Whether a contour's points, leaving out the one at index without (or
+ * none, for NO_POINT), all lie on one line and so enclose nothing. */
+static gboolean contour_is_flat_without(const Glyph *glyph, gsize contour, gsize without)
+{
+    gsize start = glyph->contour_starts[contour], end = glyph_contour_end(glyph, contour);
+    GlyphPoint a = glyph->points[start == without ? start + 1 : start];
+
+    /* The line runs from one point to the point furthest from it. */
+    GlyphPoint b = a;
+    double length = 0;
+    for (gsize i = start; i < end; i++) {
+        double distance = hypot(glyph->points[i].x - a.x, glyph->points[i].y - a.y);
+        if (i != without && distance > length) {
+            length = distance;
+            b = glyph->points[i];
+        }
+    }
+    if (length <= 0)
+        return TRUE;
+
+    for (gsize i = start; i < end; i++) {
+        GlyphPoint p = glyph->points[i];
+        double off = fabs((p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)) / length;
+        if (i != without && off > FLAT_TOLERANCE * length)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+GlyphNeed glyph_need_for_point(const Glyph *glyph, gsize index)
 {
     gsize contour = glyph_contour_of(glyph, index);
     gsize size = glyph_contour_end(glyph, contour) - glyph->contour_starts[contour];
     if (size <= GLYPH_MIN_CONTOUR_POINTS)
-        return FALSE;
+        return GLYPH_NEED_CORNERS;
+    if (contour_is_flat_without(glyph, contour, index) &&
+        !contour_is_flat_without(glyph, contour, NO_POINT))
+        return GLYPH_NEED_AREA;
+    return GLYPH_NEED_NONE;
+}
 
+gboolean glyph_can_delete_point(const Glyph *glyph, gsize index)
+{
+    return glyph_need_for_point(glyph, index) == GLYPH_NEED_NONE;
+}
+
+gboolean glyph_delete_point(Glyph *glyph, gsize index)
+{
+    if (!glyph_can_delete_point(glyph, index))
+        return FALSE;
+    glyph_remove_point(glyph, index);
+    return TRUE;
+}
+
+void glyph_remove_point(Glyph *glyph, gsize index)
+{
     memmove(&glyph->points[index], &glyph->points[index + 1],
             (glyph->n_points - index - 1) * sizeof(GlyphPoint));
     glyph->n_points--;
@@ -453,5 +509,4 @@ gboolean glyph_delete_point(Glyph *glyph, gsize index)
         if (glyph->contour_starts[c] > index)
             glyph->contour_starts[c]--;
     }
-    return TRUE;
 }

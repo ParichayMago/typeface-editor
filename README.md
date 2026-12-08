@@ -12,7 +12,7 @@ Each corner of the outline and the counter has a square handle:
 
 - Drag a handle to move that corner; the fill follows.
 - Click an edge to insert a corner there. Keep the button down to drag it straight away.
-- Click a handle to select it, then press Delete or Backspace to remove it. A contour keeps at least three corners, so it always encloses an area.
+- Click a handle to select it, then press Delete or Backspace to remove it. A corner stays when deleting it would leave its contour enclosing nothing on screen: the contour is down to three corners, or the corner is the only one off a line through the rest. Only the blend on screen is checked, so a deletion made at one end of the slider can leave that contour flat in the other master. When a corner stays, the bell rings and a line at the top of the canvas says why, until the next click.
 - Escape abandons the drag in progress.
 
 The slider under the canvas sets the weight, blending between a light master at one end and a heavy master at the other, and the glyph redraws as it moves. With the slider focused, the arrow keys, Home and End move it too.

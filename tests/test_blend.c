@@ -252,8 +252,10 @@ static void test_insert_and_delete_keep_masters_matched(void)
     assert_consistent(blend);
 
     /* The counter is a triangle in every master, so it stays whole in all. */
-    for (gsize i = 8; i < 11; i++)
+    for (gsize i = 8; i < 11; i++) {
+        g_assert_cmpint(blend_need_for_point(blend, i), ==, GLYPH_NEED_CORNERS);
         g_assert_false(blend_delete_point(blend, i));
+    }
     g_assert_cmpuint(blend->light->n_points, ==, 11);
     g_assert_cmpuint(blend->heavy->n_points, ==, 11);
     assert_consistent(blend);
@@ -271,6 +273,119 @@ static void assert_same_outline(const Glyph *a, const Glyph *b)
         g_assert_cmpfloat(a->points[i].x, ==, b->points[i].x);
         g_assert_cmpfloat(a->points[i].y, ==, b->points[i].y);
     }
+}
+
+static void test_inserting_then_deleting_a_counter_point_restores_the_counter(void)
+{
+    /* Each edge of the counter, the last being its closing edge. */
+    for (gsize edge = 8; edge < 11; edge++) {
+        Blend *blend = blend_of(NULL, NULL);
+        blend_set_weight(blend, 0.3);
+        Glyph *light = glyph_copy(blend->light);
+        Glyph *heavy = glyph_copy(blend->heavy);
+        Glyph *instance = glyph_copy(blend->instance);
+
+        gsize added = blend_insert_point(blend, edge, 0.3);
+        g_assert_cmpuint(added, ==, edge + 1);
+        g_assert_cmpuint(glyph_contour_of(blend->instance, added), ==, 1);
+        g_assert_cmpuint(glyph_contour_end(blend->instance, 0), ==, 8);
+        g_assert_cmpuint(glyph_contour_end(blend->instance, 1), ==, 12);
+        assert_consistent(blend);
+
+        g_assert_true(blend_delete_point(blend, added));
+        assert_same_outline(blend->light, light);
+        assert_same_outline(blend->heavy, heavy);
+        assert_same_outline(blend->instance, instance);
+
+        glyph_free(light);
+        glyph_free(heavy);
+        glyph_free(instance);
+        blend_free(blend);
+    }
+}
+
+static void test_delete_refuses_to_flatten_the_contour_on_screen(void)
+{
+    /* With a point on its lower edge the counter has four corners, three of
+     * them in a row; its apex is the one that keeps it open. */
+    const gsize added = 9, apex = 11;
+    const double weights[] = {0, 0.5, 1};
+
+    /* In both masters, so wherever it is seen from. */
+    for (gsize k = 0; k < G_N_ELEMENTS(weights); k++) {
+        Blend *blend = blend_of(NULL, NULL);
+        g_assert_cmpuint(blend_insert_point(blend, 8, 0.5), ==, added);
+        blend_set_weight(blend, weights[k]);
+        Glyph *light = glyph_copy(blend->light);
+        Glyph *heavy = glyph_copy(blend->heavy);
+        Glyph *instance = glyph_copy(blend->instance);
+
+        g_assert_cmpint(blend_need_for_point(blend, apex), ==, GLYPH_NEED_AREA);
+        g_assert_cmpint(blend_need_for_point(blend, added), ==, GLYPH_NEED_NONE);
+        g_assert_false(blend_delete_point(blend, apex));
+        assert_same_outline(blend->light, light);
+        assert_same_outline(blend->heavy, heavy);
+        assert_same_outline(blend->instance, instance);
+
+        glyph_free(light);
+        glyph_free(heavy);
+        glyph_free(instance);
+        blend_free(blend);
+    }
+
+    /* Lowered at the light end, the added point is off the line in the light
+     * master only, so the apex is spare there and not in the heavy master.
+     * What counts is the outline on screen. */
+    for (gsize k = 0; k < G_N_ELEMENTS(weights); k++) {
+        Blend *blend = blend_of(NULL, NULL);
+        blend_insert_point(blend, 8, 0.5);
+        blend_move_point(blend, added, (GlyphPoint){80, 110});
+        g_assert_true(glyph_can_delete_point(blend->light, apex));
+        g_assert_false(glyph_can_delete_point(blend->heavy, apex));
+        blend_set_weight(blend, weights[k]);
+
+        if (weights[k] == 1) {
+            /* The heavy master is on screen and would go flat. */
+            g_assert_false(blend_delete_point(blend, apex));
+            g_assert_cmpuint(blend->light->n_points, ==, 12);
+        } else {
+            /* The light master, or a blend that keeps some of its area, is
+             * on screen. The apex goes from both masters, which leaves the
+             * heavy master's counter flat along its lower edge. */
+            g_assert_true(blend_delete_point(blend, apex));
+            g_assert_cmpuint(blend->light->n_points, ==, 11);
+            g_assert_cmpuint(glyph_contour_end(blend->light, 1), ==, 11);
+            assert_at(blend->light, 9, 80, 110);
+            g_assert_cmpfloat(blend->heavy->points[9].y, ==, blend->heavy->points[8].y);
+            g_assert_cmpfloat(blend->heavy->points[10].y, ==, blend->heavy->points[8].y);
+        }
+        assert_consistent(blend);
+        blend_free(blend);
+    }
+}
+
+static void test_an_inserted_point_can_always_be_taken_back(void)
+{
+    Blend *blend = blend_of(NULL, NULL);
+
+    /* The counter, dragged flat along its lower edge in the light master. */
+    blend_move_point(blend, 10, (GlyphPoint){80, 99});
+    Glyph *light = glyph_copy(blend->light);
+    Glyph *heavy = glyph_copy(blend->heavy);
+
+    /* A point pulled out of the flat counter is all that opens it, so it is
+     * not there to delete; undoing the insertion takes it out all the same. */
+    gsize added = blend_insert_point(blend, 8, 0.5);
+    blend_move_point(blend, added, (GlyphPoint){70, 80});
+    g_assert_false(blend_delete_point(blend, added));
+    blend_remove_point(blend, added);
+    assert_same_outline(blend->light, light);
+    assert_same_outline(blend->heavy, heavy);
+    assert_consistent(blend);
+
+    glyph_free(light);
+    glyph_free(heavy);
+    blend_free(blend);
 }
 
 static void test_saved_document_reads_back_exactly(void)
@@ -387,6 +502,10 @@ int main(int argc, char **argv)
     g_test_add_func("/blend/set-weight", test_set_weight);
     g_test_add_func("/blend/move-point", test_move_point);
     g_test_add_func("/blend/insert-and-delete", test_insert_and_delete_keep_masters_matched);
+    g_test_add_func("/blend/insert-then-delete-on-the-counter",
+                    test_inserting_then_deleting_a_counter_point_restores_the_counter);
+    g_test_add_func("/blend/delete-refuses-to-flatten", test_delete_refuses_to_flatten_the_contour_on_screen);
+    g_test_add_func("/blend/inserted-point-taken-back", test_an_inserted_point_can_always_be_taken_back);
     g_test_add_func("/blend/document-round-trip", test_saved_document_reads_back_exactly);
     g_test_add_func("/blend/document-view-box-and-fill-rule", test_document_keeps_view_box_and_fill_rule);
     g_test_add_func("/blend/unusable-document", test_unusable_document_is_rejected);

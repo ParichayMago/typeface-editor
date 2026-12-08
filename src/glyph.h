@@ -62,11 +62,28 @@ GlyphPoint glyph_edge_point(const Glyph *glyph, gsize edge, double t);
  * after it move up by one. */
 gsize glyph_insert_point(Glyph *glyph, gsize edge, GlyphPoint point);
 
-/* Removes a point, joining its two neighbours. Points after it move down by
- * one. A contour is never taken below GLYPH_MIN_CONTOUR_POINTS, where it
- * would stop enclosing anything; in that case nothing changes and the
- * result is FALSE. */
+/* What a contour needs one of its points for: why losing the point would
+ * stop it enclosing anything. A contour that is already flat has no area to
+ * lose, and needs its points only to stay at the minimum. */
 #define GLYPH_MIN_CONTOUR_POINTS 3
+typedef enum {
+    GLYPH_NEED_NONE,    /* the contour can spare the point */
+    GLYPH_NEED_CORNERS, /* it is down to GLYPH_MIN_CONTOUR_POINTS */
+    GLYPH_NEED_AREA,    /* the point is the only one off a line that all the others lie on */
+} GlyphNeed;
+GlyphNeed glyph_need_for_point(const Glyph *glyph, gsize index);
+
+/* Whether a point's contour can spare it: it has no need for it. */
+gboolean glyph_can_delete_point(const Glyph *glyph, gsize index);
+
+/* Removes a point, joining its two neighbours. Points after it move down by
+ * one. When its contour cannot spare the point nothing changes and the
+ * result is FALSE. */
 gboolean glyph_delete_point(Glyph *glyph, gsize index);
+
+/* Removes a point without asking whether its contour can spare it: for
+ * taking back an inserted point, and for an outline that has to follow
+ * another that has given the point up. */
+void glyph_remove_point(Glyph *glyph, gsize index);
 
 #endif
