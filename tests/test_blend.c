@@ -25,6 +25,18 @@ static void assert_at(const Glyph *glyph, gsize index, double x, double y)
     g_assert_cmpfloat_with_epsilon(glyph->points[index].y, y, EPSILON);
 }
 
+static void assert_same_outline(const Glyph *a, const Glyph *b)
+{
+    g_assert_cmpuint(a->n_points, ==, b->n_points);
+    g_assert_cmpuint(a->n_contours, ==, b->n_contours);
+    for (gsize c = 0; c < a->n_contours; c++)
+        g_assert_cmpuint(a->contour_starts[c], ==, b->contour_starts[c]);
+    for (gsize i = 0; i < a->n_points; i++) {
+        g_assert_cmpfloat(a->points[i].x, ==, b->points[i].x);
+        g_assert_cmpfloat(a->points[i].y, ==, b->points[i].y);
+    }
+}
+
 /* The instance must always be the masters blended at the current weight. */
 static void assert_consistent(const Blend *blend)
 {
@@ -200,6 +212,17 @@ static void test_move_point(void)
     assert_at(blend->light, 2, light.x, light.y);
     assert_consistent(blend);
 
+    /* The other master does not move at all, not even by rounding, however
+     * many steps a drag at an end takes. */
+    for (int end = 0; end <= 1; end++) {
+        blend_set_weight(blend, end);
+        Glyph *other = glyph_copy(end ? blend->light : blend->heavy);
+        for (int step = 1; step <= 50; step++)
+            blend_move_point(blend, 6, (GlyphPoint){52 + step / 7.0, 122 - step / 3.0});
+        assert_same_outline(end ? blend->light : blend->heavy, other);
+        glyph_free(other);
+    }
+
     /* Halfway, both masters move by as much as the instance does. */
     blend_set_weight(blend, 0.5);
     light = blend->light->points[10];
@@ -261,18 +284,6 @@ static void test_insert_and_delete_keep_masters_matched(void)
     assert_consistent(blend);
 
     blend_free(blend);
-}
-
-static void assert_same_outline(const Glyph *a, const Glyph *b)
-{
-    g_assert_cmpuint(a->n_points, ==, b->n_points);
-    g_assert_cmpuint(a->n_contours, ==, b->n_contours);
-    for (gsize c = 0; c < a->n_contours; c++)
-        g_assert_cmpuint(a->contour_starts[c], ==, b->contour_starts[c]);
-    for (gsize i = 0; i < a->n_points; i++) {
-        g_assert_cmpfloat(a->points[i].x, ==, b->points[i].x);
-        g_assert_cmpfloat(a->points[i].y, ==, b->points[i].y);
-    }
 }
 
 static void test_inserting_then_deleting_a_counter_point_restores_the_counter(void)
@@ -432,6 +443,39 @@ static void test_saved_document_reads_back_exactly(void)
     blend_free(blend);
 }
 
+static void test_an_edit_at_the_heavy_end_is_saved_in_the_heavy_master_alone(void)
+{
+    Glyph *outline;
+    Blend *blend = blend_of(NULL, &outline);
+    Glyph *derived = glyph_copy(blend->heavy);
+
+    blend_set_weight(blend, 1);
+    blend_move_point(blend, 1, (GlyphPoint){32.25, 18.5});
+
+    char *text = blend_serialize(blend);
+    GError *error = NULL;
+    Blend *restored = blend_parse(text, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(restored);
+
+    /* The light master is still the outline the blend was started from. */
+    assert_same_outline(restored->light, outline);
+
+    /* The heavy master has the moved point, and its others as derived. */
+    derived->points[1] = (GlyphPoint){32.25, 18.5};
+    assert_same_outline(restored->heavy, derived);
+
+    /* It comes back at the heavy end, showing the heavy master. */
+    g_assert_cmpfloat(restored->weight, ==, 1);
+    assert_same_outline(restored->instance, restored->heavy);
+
+    g_free(text);
+    blend_free(restored);
+    glyph_free(derived);
+    blend_free(blend);
+    glyph_free(outline);
+}
+
 static void test_document_keeps_view_box_and_fill_rule(void)
 {
     Blend *blend = blend_of("<svg viewBox='-2.5 10 40 0.125'><path d='M0 10 L30 10 L30 10.1 Z'/></svg>", NULL);
@@ -507,6 +551,8 @@ int main(int argc, char **argv)
     g_test_add_func("/blend/delete-refuses-to-flatten", test_delete_refuses_to_flatten_the_contour_on_screen);
     g_test_add_func("/blend/inserted-point-taken-back", test_an_inserted_point_can_always_be_taken_back);
     g_test_add_func("/blend/document-round-trip", test_saved_document_reads_back_exactly);
+    g_test_add_func("/blend/document-heavy-end-edit",
+                    test_an_edit_at_the_heavy_end_is_saved_in_the_heavy_master_alone);
     g_test_add_func("/blend/document-view-box-and-fill-rule", test_document_keeps_view_box_and_fill_rule);
     g_test_add_func("/blend/unusable-document", test_unusable_document_is_rejected);
     return g_test_run();

@@ -1025,12 +1025,35 @@ def test_number(s):
     s.key("End")
     check_true("and the number says so", s.shot().readout() == past)
 
+    # A typed weight is kept exactly as typed, even one whose number reads
+    # as an end: only the knob is taken to the ends.
+    for text in ("0.997", "0.004", "0.994", "0.3449"):
+        s.type_weight(text)
+        s.xdotool("key", "ctrl+s")
+        s.settle()
+        check_true("%s is kept as typed" % text, saved_weight(saved) == float(text), saved_weight(saved))
+
 
 def saved_weight(path):
     with open(path) as saved:
         for line in saved:
             if line.startswith("weight="):
                 return float(line.split("=", 1)[1])
+    return None
+
+
+def path_points(data):
+    """The corners of path data made only of M, L and Z, as (x, y) pairs."""
+    numbers = [float(word.lstrip("ML")) for word in data.split() if word != "Z"]
+    return list(zip(numbers[::2], numbers[1::2]))
+
+
+def saved_master(path, name):
+    """The corners of one master in a saved glyph."""
+    with open(path) as saved:
+        for line in saved:
+            if line.startswith(name + "="):
+                return path_points(line.split("=", 1)[1])
     return None
 
 
@@ -1189,11 +1212,181 @@ def test_save(s):
     check_true("the refusal names the file", "broken.glyph" in refused.stderr, refused.stderr)
 
 
+def test_heavy_only(s):
+    parked = (5, 5)          # a corner of the canvas, away from every handle and edge
+    spread_heavy = (45, 30)  # left of the heavy master's apex until its corner is pulled out
+    saved = os.path.join(s.tmp, "glyph-A.glyph")
+
+    def park():
+        s.move(*parked)
+        s.settle()
+
+    park()
+    light = s.shot()
+
+    # Take the knob to the heavy end and pull the heavy master's top-left
+    # corner out to the left. Nothing else is edited.
+    s.slide(0.0)
+    s.xdotool("mousedown", "1")
+    s.slide(1.1)
+    s.xdotool("mouseup", "1")
+    park()
+    untouched = s.shot()
+    check("heavy: left of the apex is empty", untouched.at(*spread_heavy), BACKGROUND)
+    s.drag((62.3, 18), (32.3, 18))
+    s.click(*parked)
+    time.sleep(0.6)
+    edited = s.shot()
+    check("heavy: the corner is pulled out", edited.at(*spread_heavy), FILL)
+    check_true("which is a change to save", s.title().startswith("• "), s.title())
+
+    # Save, and close the window.
+    s.xdotool("key", "ctrl+s")
+    check_true("the first save asks for a file", s.focus_dialog() == "Save Glyph")
+    s.answer_dialog("Return")
+    s.request_close()
+    check_true("the saved glyph closes without asking", s.exited() == 0)
+
+    # On disk the light master is still the SVG's outline, to the last digit,
+    # and the heavy master has the corner where it was dropped.
+    with open(s.svg) as svg:
+        outline = path_points(svg.read().split(' d="')[1].split('"')[0])
+    check_true("the slider is saved at the heavy end", saved_weight(saved) == 1.0, saved_weight(saved))
+    check_true("the saved light master is the SVG's outline exactly",
+               saved_master(saved, "light") == outline, saved_master(saved, "light"))
+    corner = saved_master(saved, "heavy")[1]
+    check_true("the saved heavy master has the corner where it was dropped",
+               abs(corner[0] - 32.3) < 1 and abs(corner[1] - 18) < 1, corner)
+
+    # Opening the saved glyph shows the heavy end, with the edit.
+    s.open(saved)
+    park()
+    reopened = s.shot()
+    check_true("reopening shows the edited heavy master exactly", reopened.canvas() == edited.canvas())
+    check_true("and not the heavy master as it was derived", reopened.canvas() != untouched.canvas())
+    check_true("with the same preview string", reopened.preview() == edited.preview())
+    check_true("the slider is at the heavy end", s.along(reopened.knob()) > 0.9, reopened.knob())
+    check_true("and the number is the heavy end's", reopened.readout() == edited.readout())
+    check_true("with nothing to save", s.title() == "glyph-A.glyph — glyph editor", s.title())
+
+    # The edit is on the heavy end only: the light end is as the SVG gave it.
+    s.key("Home")
+    check_true("reopened: the light master is untouched", s.shot().canvas() == light.canvas())
+    s.key("End")
+    check_true("reopened: the edit is still there back at the heavy end", s.shot().canvas() == edited.canvas())
+
+
+def test_end_weights(s):
+    saved = os.path.join(s.tmp, "glyph-A.glyph")
+    track = s.track_right - s.track_left
+
+    def save():
+        s.xdotool("key", "ctrl+s")
+        if not os.path.exists(saved):
+            s.focus_dialog()
+            s.answer_dialog("Return")
+            s.xdotool("windowfocus", "--sync", s.window)
+        s.settle()
+
+    def leave_knob(fraction):
+        """Drags the knob from the light end to a fraction of the way along
+        the track, lets go there, and returns the weight that is then saved."""
+        s.key("Home")
+        s.slide(0.0)
+        s.xdotool("mousedown", "1")
+        s.slide(fraction)
+        s.xdotool("mouseup", "1")
+        s.settle()
+        save()
+        return saved_weight(saved)
+
+    def approach(end):
+        """Leaves the knob a pixel nearer an end of the track each time, 0 or
+        1, from several pixels short of it, until the weight is that end's.
+        Returns how far from the end each weight saved on the way was."""
+        inward = 1 if end == 0 else -1
+        short = []
+        for pixels in range(6, -8, -1):
+            short.append(abs(end - leave_knob(end + inward * pixels / track)))
+            if short[-1] == 0:
+                break
+        return short
+
+    def check_approach(name, short):
+        # Short of the end each pixel is its own weight, a fraction of a
+        # hundredth from the last. The pixels within half a hundredth of the
+        # end, where the number would read as the end, are the end itself.
+        steps = [a - b for a, b in zip(short, short[1:-1])]
+        check_true("%s: each pixel short of the end has its own weight" % name,
+                   len(steps) >= 2 and 0 < min(steps) and max(steps) < 0.005
+                   and max(steps) - min(steps) < 1e-9, short)
+        check_true("%s: none of them one that would read as the end" % name,
+                   all(distance >= 0.005 for distance in short[:-1]), short)
+        check_true("%s: and the next pixel, which would, is the end exactly" % name,
+                   short[-1] == 0 and len(steps) >= 2 and short[-2] - max(steps) < 0.005, short)
+
+    save()
+    with open(s.svg) as svg:
+        outline = path_points(svg.read().split(' d="')[1].split('"')[0])
+    derived = saved_master(saved, "heavy")
+
+    # A knob left a pixel short of the heavy end, where the number reads
+    # 1.00, is at the heavy end, and a corner dragged there leaves the light
+    # master exactly as it was.
+    check_approach("heavy", approach(1))
+    s.drag((62.3, 18), (32.3, 18))
+    save()
+    edited = saved_master(saved, "heavy")
+    check_true("heavy: a corner dragged there moves in the heavy master", abs(edited[1][0] - 32.3) < 1, edited[1])
+    check_true("heavy: and nothing else in it does", edited[:1] + edited[2:] == derived[:1] + derived[2:], edited)
+    check_true("heavy: and the light master does not move at all",
+               saved_master(saved, "light") == outline, saved_master(saved, "light"))
+
+    # The same at the light end, for the heavy master.
+    check_approach("light", approach(0))
+    s.drag((67, 18), (47, 18))
+    save()
+    light = saved_master(saved, "light")
+    check_true("light: a corner dragged there moves in the light master", abs(light[1][0] - 47) < 1, light[1])
+    check_true("light: and the heavy master does not move at all",
+               saved_master(saved, "heavy") == edited, saved_master(saved, "heavy"))
+
+    # Only the knob does this. A glyph saved a little short of the heavy end
+    # opens with the weight it was saved with, however its number reads, and
+    # is at the heavy end once its knob is dragged there.
+    for weight in (0.9975, 0.9925):
+        s.quit()
+        with open(saved) as document:
+            lines = ["weight=%r\n" % weight if line.startswith("weight=") else line for line in document]
+        with open(saved, "w") as document:
+            document.writelines(lines)
+        s.open(saved)
+        check_true("opening a glyph saved at %s leaves nothing to save" % weight,
+                   s.title() == "glyph-A.glyph — glyph editor", s.title())
+        save()
+        check_true("it has the weight it was saved with", saved_weight(saved) == weight, saved_weight(saved))
+        s.slide(s.along(s.shot().knob()))
+        s.xdotool("mousedown", "1")
+        s.slide(1.1)
+        s.xdotool("mouseup", "1")
+        s.settle()
+        save()
+        check_true("and its knob dragged to the heavy end is exactly there", saved_weight(saved) == 1.0,
+                   saved_weight(saved))
+    s.drag((96.6, 18), (126.6, 18))
+    save()
+    check_true("reopened: a corner dragged there moves in the heavy master",
+               abs(saved_master(saved, "heavy")[2][0] - 126.6) < 1, saved_master(saved, "heavy")[2])
+    check_true("reopened: and the light master does not move at all",
+               saved_master(saved, "light") == light, saved_master(saved, "light"))
+
+
 def main():
     if not os.path.exists(EDITOR):
         sys.exit("build/glyph-editor is missing; run `make` first")
     fixtures = sorted(os.listdir(FIXTURES))
-    scenarios = (test_drag, test_insert, test_delete, test_weight, test_number, test_save)
+    scenarios = (test_drag, test_insert, test_delete, test_weight, test_number, test_save, test_heavy_only,
+                 test_end_weights)
     # Naming scenarios on the command line runs just those.
     for scenario in [s for s in scenarios if s.__name__ in sys.argv[1:]] or scenarios:
         print("# %s" % scenario.__name__, flush=True)

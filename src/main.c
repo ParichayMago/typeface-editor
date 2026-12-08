@@ -544,6 +544,16 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer dat
     }
 }
 
+/* Where the knob goes when it is sent to a weight: to an end of the range
+ * from where the number beside the slider would show 0.00 or 1.00, and
+ * otherwise to that weight. A knob that reads as an end is then on that
+ * master alone, where a dragged corner leaves the other master untouched. */
+static double settled_weight(double weight)
+{
+    double hundredths = round(weight * 100);
+    return hundredths <= 0 ? 0.0 : hundredths >= 100 ? 1.0 : weight;
+}
+
 static void update_weight_value(Editor *ed)
 {
     char text[16];
@@ -562,6 +572,27 @@ static void on_weight_changed(GtkRange *range, gpointer data)
     update_weight_value(ed);
     set_modified(ed, TRUE);
     refresh_hover(ed);
+}
+
+/* Takes the slider to an end from where the number would already read as
+ * that end, and otherwise leaves it to go where it was sent. */
+static gboolean on_weight_change_value(GtkRange *range, GtkScrollType scroll, gdouble value,
+                                       gpointer data)
+{
+    double settled = settled_weight(value);
+    if (settled == value)
+        return FALSE;
+
+    /* The wheel steps from where the slider is, and a step too short to
+     * clear an end would never get off it: it takes the slider just clear. */
+    GdkEvent *event = gtk_get_current_event();
+    gboolean wheel = event != NULL && event->type == GDK_SCROLL;
+    g_clear_pointer(&event, gdk_event_free);
+    if (wheel && value > 0 && value < 1 && gtk_range_get_value(range) == settled)
+        settled = fabs(settled - 0.01);
+
+    gtk_range_set_value(range, settled);
+    return TRUE;
 }
 
 /* A click on the slider takes the notice away, as one on the canvas does. */
@@ -792,6 +823,7 @@ int main(int argc, char **argv)
     gtk_scale_set_draw_value(GTK_SCALE(weight), FALSE);
     gtk_widget_set_tooltip_text(weight, "Weight");
     atk_object_set_name(gtk_widget_get_accessible(weight), "Weight");
+    g_signal_connect(weight, "change-value", G_CALLBACK(on_weight_change_value), &ed);
     g_signal_connect(weight, "value-changed", G_CALLBACK(on_weight_changed), &ed);
     g_signal_connect(weight, "button-press-event", G_CALLBACK(on_weight_press), &ed);
 

@@ -15,7 +15,7 @@ Each corner of the outline and the counter has a square handle:
 - Click a handle to select it, then press Delete or Backspace to remove it. A corner stays when deleting it would leave its contour enclosing nothing on screen: the contour is down to three corners, or the corner is the only one off a line through the rest. Only the blend on screen is checked, so a deletion made at one end of the slider can leave that contour flat in the other master. When a corner stays, the bell rings and a line at the top of the canvas says why, until the next click.
 - Escape abandons the drag in progress.
 
-The slider under the canvas sets the weight, blending between a light master at one end and a heavy master at the other, and the glyph redraws as it moves. With the slider focused, the arrow keys, Home and End move it too. Holding Shift while dragging the knob moves it more slowly, for fine adjustment. The number after the slider is the weight, from 0.00 at the light master to 1.00 at the heavy one, and it follows the slider as it is dragged. To go straight to a weight, click the number, type one over it, such as 0.35, and press Enter; a weight beyond either end goes to that end. Escape, or a click on the canvas or the slider, gives up what was typed.
+The slider under the canvas sets the weight, blending between a light master at one end and a heavy master at the other, and the glyph redraws as it moves. With the slider focused, the arrow keys, Home and End move it too. Holding Shift while dragging the knob moves it more slowly, for fine adjustment. The number after the slider is the weight, from 0.00 at the light master to 1.00 at the heavy one, and it follows the slider as it is dragged. The number shows two decimals of a weight that is kept, and saved, as finely as the knob is placed. Only a knob left where the number would read 0.00 or 1.00 is taken to that end, so that a knob that reads as a master is exactly on it, not a little short. To go straight to a weight, click the number, type one over it, such as 0.35, and press Enter; a weight beyond either end goes to that end, and any other is kept exactly as typed, so 0.997 reads 1.00 and is still a little short of the heavy master. Escape, or a click on the canvas or the slider, gives up what was typed.
 
 Between the canvas and the slider, a preview strip sets a short string in the current blend: the glyph four times, AAAA for the A, each as wide as the SVG's view box. It redraws with every change to the slider or a corner.
 
@@ -32,6 +32,6 @@ Ctrl+S saves the glyph as one file holding both masters and the slider position.
 
 Nothing is saved until Ctrl+S. A dot at the start of the window title marks unsaved changes, and closing the window with unsaved changes asks whether to save them.
 
-The saved file is plain text: the view box, the fill rule, the weight from 0 to 1, and each master as SVG path data.
+The saved file is plain text: the view box, the fill rule, the weight from 0 to 1, and each master as SVG path data. A weight opens exactly as it is written there.
 
 `make test` runs the outline and blend tests and a headless test that drags, inserts and deletes corners, moves the slider, watches the preview strip, and saves and reopens a glyph in the real window under Xvfb. The headless test works on copies of the fixture in a temporary folder.
