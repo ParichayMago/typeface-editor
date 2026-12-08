@@ -1,0 +1,774 @@
+#!/usr/bin/env python3
+"""Drives the real editor window under Xvfb: drags, inserts and deletes corner
+points, moves the weight slider and reopens the editor with xdotool, and
+checks the screenshots to see the filled glyph follow.
+
+Each scenario works on its own copy of the fixture in a temporary folder, and
+saves there."""
+
+import ctypes
+import ctypes.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import gi
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EDITOR = os.path.join(ROOT, "build", "glyph-editor")
+FIXTURES = os.path.join(ROOT, "fixtures")
+
+# Mirrors the layout in src/main.c. The canvas fills the window above the
+# preview strip and the weight slider's row, and the 160x180 viewBox is
+# fitted into the canvas with a 48 px margin and centred. The preview strip
+# sets the glyph four times, each as wide as the viewBox and as tall as the
+# strip less a 10 px margin, centred as a line.
+VIEW_W, VIEW_H, MARGIN = 160.0, 180.0, 48.0
+PREVIEW_LENGTH, PREVIEW_MARGIN = 4, 10.0
+
+BACKGROUND = (244, 242, 238)
+PAPER = (255, 255, 255)  # the preview strip
+FILL = (30, 33, 38)
+ACCENT = (37, 99, 235)  # a selected handle
+
+
+class Session:
+    def __init__(self, tmp, name):
+        self.tmp = tmp
+        self.name = name
+        read_fd, write_fd = os.pipe()
+        self.xvfb = subprocess.Popen(
+            ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1000x900x24", "-nolisten", "tcp"],
+            pass_fds=[write_fd],
+            stderr=subprocess.DEVNULL,
+        )
+        os.close(write_fd)
+        with os.fdopen(read_fd) as displayfd:
+            number = displayfd.readline().strip()
+        if not number:
+            raise RuntimeError("Xvfb did not start")
+        # The memory backend keeps the file chooser's settings out of dconf.
+        self.env = dict(os.environ, DISPLAY=":" + number, GDK_BACKEND="x11", GSETTINGS_BACKEND="memory")
+        self.env.pop("WAYLAND_DISPLAY", None)
+
+        self.svg = os.path.join(tmp, "glyph-A.svg")
+        shutil.copy(os.path.join(FIXTURES, "glyph-A.svg"), self.svg)
+        self.shots = 0
+        self.editor = None
+        self.open()
+
+    def open(self, path=None):
+        """Starts the editor on the copied fixture, or on a saved glyph."""
+        self.editor = subprocess.Popen([EDITOR, path or self.svg], env=self.env)
+        self.window = self.find_window("glyph editor")
+        geometry = dict(
+            line.split("=") for line in self.xdotool("getwindowgeometry", "--shell", self.window).splitlines()
+        )
+        self.x, self.y = int(geometry["X"]), int(geometry["Y"])
+        self.width, self.height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+        self.slider_x = None
+        self.settle()
+
+        # Down the window's left edge, the canvas is the run of plain
+        # background at the top and the preview strip is the run of white
+        # under it. The slider's row is what is left.
+        first = self.shot()
+
+        def run(start, colour):
+            end = start
+            while end < self.height and first.pixel(self.x + 2, self.y + end) == colour:
+                end += 1
+            return end
+
+        canvas_height = run(0, BACKGROUND)
+        preview_top = canvas_height
+        while preview_top < self.height and first.pixel(self.x + 2, self.y + preview_top) != PAPER:
+            preview_top += 1
+        preview_bottom = run(preview_top, PAPER)
+        if not 200 < canvas_height <= preview_top < preview_bottom < self.height:
+            raise RuntimeError(
+                "could not find the canvas, the preview strip and the slider (rows %d, %d, %d of %d)"
+                % (canvas_height, preview_top, preview_bottom, self.height)
+            )
+        if preview_top - canvas_height > 4:
+            raise RuntimeError("the preview strip is not directly under the canvas")
+        self.preview_top, self.preview_bottom = preview_top, preview_bottom
+        self.scale = min((self.width - 2 * MARGIN) / VIEW_W, (canvas_height - 2 * MARGIN) / VIEW_H)
+        self.off_x = (self.width - VIEW_W * self.scale) / 2
+        self.off_y = (canvas_height - VIEW_H * self.scale) / 2
+        self.canvas_height = canvas_height
+        self.slider_y = self.y + (preview_bottom + self.height) // 2
+
+    def quit(self):
+        """Stops the editor without giving it a chance to do anything."""
+        if self.editor is not None:
+            self.editor.kill()
+            self.editor.wait()
+            self.editor = None
+
+    def find_window(self, name):
+        return self.xdotool("search", "--sync", "--onlyvisible", "--name", name).split()[0]
+
+    def title(self):
+        return self.xdotool("getwindowname", self.window).strip()
+
+    def dialogs(self):
+        """The editor's visible windows other than its main one. Tooltips and
+        other pop-ups, which bypass the window manager, are not dialogs."""
+        found = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--class", "glyph-editor"],
+            env=self.env, capture_output=True, text=True, timeout=20,
+        ).stdout.split()
+        dialogs = []
+        for window in found:
+            info = subprocess.run(
+                ["xwininfo", "-id", window], env=self.env, capture_output=True, text=True, timeout=20
+            )
+            if window != self.window and "Override Redirect State: no" in info.stdout:
+                dialogs.append(window)
+        return dialogs
+
+    def focus_dialog(self):
+        """Waits for a dialog and gives it the keyboard, as a window manager
+        would; there is none on this display."""
+        deadline = time.time() + 10
+        while not self.dialogs():
+            if time.time() > deadline:
+                raise RuntimeError("no dialog appeared")
+            time.sleep(0.05)
+        dialog = self.dialogs()[0]
+        self.xdotool("windowfocus", "--sync", dialog)
+        self.settle()
+        return self.xdotool("getwindowname", dialog).strip()
+
+    def answer_dialog(self, key):
+        """Presses a key in the dialog that has the keyboard and waits for the
+        dialog to go away."""
+        self.xdotool("key", key)
+        deadline = time.time() + 10
+        while self.dialogs() and self.exited(0) is None:
+            if time.time() > deadline:
+                raise RuntimeError("the dialog did not close")
+            time.sleep(0.05)
+        self.settle()
+
+    def request_close(self):
+        """Asks the editor's window to close, as a window manager's close
+        button does."""
+        x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        class ClientMessage(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int),
+                ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int),
+                ("data", ctypes.c_long * 5),
+            ]
+
+        class Event(ctypes.Union):
+            _fields_ = [("client", ClientMessage), ("pad", ctypes.c_long * 24)]
+
+        display = x11.XOpenDisplay(self.env["DISPLAY"].encode())
+        event = Event()
+        event.client.type = 33  # ClientMessage
+        event.client.window = int(self.window)
+        event.client.message_type = x11.XInternAtom(display, b"WM_PROTOCOLS", 0)
+        event.client.format = 32
+        event.client.data[0] = x11.XInternAtom(display, b"WM_DELETE_WINDOW", 0)
+        x11.XSendEvent(display, int(self.window), 0, 0, ctypes.byref(event))
+        x11.XFlush(display)
+        x11.XCloseDisplay(display)
+        self.settle()
+
+    def exited(self, timeout=5):
+        """The editor's exit status once it has gone, or None while it runs."""
+        try:
+            return self.editor.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def close(self):
+        self.quit()
+        self.xvfb.terminate()
+        self.xvfb.wait()
+
+    def xdotool(self, *args):
+        result = subprocess.run(["xdotool", *args], env=self.env, capture_output=True, text=True, timeout=20)
+        if result.returncode != 0:
+            raise RuntimeError(
+                "xdotool %s failed on display %s: %s" % (" ".join(args), self.env["DISPLAY"], result.stderr.strip())
+            )
+        return result.stdout
+
+    def settle(self):
+        time.sleep(0.25)
+
+    def screen(self, gx, gy):
+        """Screen pixel of a position given in glyph units."""
+        return (
+            round(self.x + self.off_x + gx * self.scale),
+            round(self.y + self.off_y + gy * self.scale),
+        )
+
+    def move(self, gx, gy):
+        x, y = self.screen(gx, gy)
+        self.xdotool("mousemove", str(x), str(y))
+
+    def click(self, gx, gy):
+        self.move(gx, gy)
+        self.xdotool("click", "1")
+        self.settle()
+
+    def key(self, name):
+        self.xdotool("key", name)
+        self.settle()
+
+    def slide(self, fraction, steps=8):
+        """Moves the pointer along the slider's row, to a fraction of the
+        window's width. The ends of the row are beyond the ends of the track."""
+        target = self.x + round(fraction * (self.width - 1))
+        start = target if self.slider_x is None else self.slider_x
+        for i in range(1, steps + 1):
+            x = round(start + (target - start) * i / steps)
+            self.xdotool("mousemove", str(x), str(self.slider_y))
+            time.sleep(0.02)
+        # While its knob is held, GtkScale acts on each pointer position only
+        # when the next one arrives. A one-pixel nudge makes it catch up.
+        nudge = target + 1 if target < self.x + self.width - 1 else target - 1
+        self.xdotool("mousemove", str(nudge), str(self.slider_y))
+        self.slider_x = nudge
+        self.settle()
+
+    def drag(self, start, end, release=True, steps=8):
+        self.move(*start)
+        self.xdotool("mousedown", "1")
+        for i in range(1, steps + 1):
+            t = i / steps
+            self.move(start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t)
+            time.sleep(0.02)
+        if release:
+            self.xdotool("mouseup", "1")
+        self.settle()
+
+    def shot(self):
+        self.shots += 1
+        path = os.path.join(self.tmp, "shot%d.png" % self.shots)
+        subprocess.run(["scrot", "--overwrite", path], env=self.env, check=True, timeout=20)
+        keep = os.environ.get("INTERACTION_TEST_SHOTS")
+        if keep:
+            os.makedirs(keep, exist_ok=True)
+            subprocess.run(["cp", path, os.path.join(keep, "%s-%d.png" % (self.name, self.shots))], check=True)
+        return Shot(self, GdkPixbuf.Pixbuf.new_from_file(path))
+
+
+class Shot:
+    def __init__(self, session, pixbuf):
+        self.session = session
+        self.pixels = pixbuf.get_pixels()
+        self.stride = pixbuf.get_rowstride()
+        self.channels = pixbuf.get_n_channels()
+
+    def pixel(self, x, y):
+        i = y * self.stride + x * self.channels
+        return tuple(self.pixels[i : i + 3])
+
+    def at(self, gx, gy):
+        return self.pixel(*self.session.screen(gx, gy))
+
+    def canvas(self):
+        """Every pixel of the canvas, for comparing two screenshots."""
+        s = self.session
+        return [
+            bytes(self.pixels[(s.y + row) * self.stride + s.x * self.channels :][: s.width * self.channels])
+            for row in range(s.canvas_height)
+        ]
+
+    def preview(self):
+        """Every pixel of the preview strip."""
+        s = self.session
+        return [
+            bytes(self.pixels[(s.y + row) * self.stride + s.x * self.channels :][: s.width * self.channels])
+            for row in range(s.preview_top, s.preview_bottom)
+        ]
+
+    def preview_ink(self):
+        """How many dark pixels each glyph of the preview string has, in
+        order, followed by how many lie outside all of them."""
+        s = self.session
+        advance = VIEW_W * (s.preview_bottom - s.preview_top - 2 * PREVIEW_MARGIN) / VIEW_H
+        left = (s.width - PREVIEW_LENGTH * advance) / 2
+        ink = [0] * (PREVIEW_LENGTH + 1)
+        for y in range(s.preview_top, s.preview_bottom):
+            for x in range(s.width):
+                if self.pixel(s.x + x, s.y + y)[0] < 128:
+                    cell = int((x + 0.5 - left) // advance)
+                    ink[cell if 0 <= cell < PREVIEW_LENGTH else PREVIEW_LENGTH] += 1
+        return ink
+
+    def knob(self):
+        """Window x of the middle of the slider's knob: the one long run of
+        white on the slider's row."""
+        s = self.session
+        white = [x for x in range(s.width) if min(self.pixel(s.x + x, s.slider_y)) >= 250]
+        if len(white) < 8 or white[-1] - white[0] > 40:
+            raise RuntimeError("could not find the slider's knob")
+        return (white[0] + white[-1]) / 2
+
+
+failures = []
+
+
+def check(what, colour, expected):
+    if all(abs(a - b) <= 6 for a, b in zip(colour, expected)):
+        print("ok   %s" % what)
+    else:
+        failures.append(what)
+        print("FAIL %s: pixel is %s, expected %s" % (what, colour, expected))
+
+
+def check_true(what, condition, detail=""):
+    if condition:
+        print("ok   %s" % what)
+    else:
+        failures.append(what)
+        print("FAIL %s%s" % (what, ": %s" % detail if detail else ""))
+
+
+def check_not(what, colour, unexpected):
+    if any(abs(a - b) > 6 for a, b in zip(colour, unexpected)):
+        print("ok   %s" % what)
+    else:
+        failures.append(what)
+        print("FAIL %s: pixel is still %s" % (what, colour))
+
+
+# Probes, in glyph units. Each sits well clear of every edge and handle.
+stem = (40, 130)         # inside the left leg
+counter = (80, 80)       # inside the triangular hole
+crossbar = (80, 110)     # inside the bar under the hole
+left_of_apex = (50, 30)  # outside the glyph until the apex is widened
+below_bar = (80, 140)    # between the legs, under the bar
+
+
+def test_drag(s):
+    before = s.shot()
+    ink = before.preview_ink()
+    check_true("the preview strip sets the A four times", min(ink[:4]) > 100 and ink[4] == 0, ink)
+    check_true("each the same", max(ink[:4]) - min(ink[:4]) < 0.1 * max(ink[:4]), ink)
+    check("the A is filled", before.at(*stem), FILL)
+    check("the crossbar is filled", before.at(*crossbar), FILL)
+    check("the counter is open", before.at(*counter), BACKGROUND)
+    check("outside the apex is empty", before.at(*left_of_apex), BACKGROUND)
+    check("between the legs is empty", before.at(*below_bar), BACKGROUND)
+    check_not("a handle sits on the apex corner", before.at(67, 18), BACKGROUND)
+
+    # Pick the top-left apex corner up slightly off-centre and pull it left.
+    s.drag((68, 19), (28, 19))
+    after = s.shot()
+    check("dragging the apex corner widens the fill", after.at(*left_of_apex), FILL)
+    wider = after.preview_ink()
+    check_true("and widens every A in the preview", all(wider[i] > 1.05 * ink[i] for i in range(4)), wider)
+    check_not("the handle follows to where it was dropped", after.at(27, 18), BACKGROUND)
+    check("the rest of the glyph is untouched", after.at(*stem), FILL)
+    check("the counter stays open", after.at(*counter), BACKGROUND)
+
+    # The counter is a contour too: lower its two bottom corners into the gap.
+    s.drag((61, 99), (61, 150))
+    s.drag((99, 99), (99, 150))
+    after = s.shot()
+    check("dragging counter corners opens up the crossbar", after.at(*crossbar), BACKGROUND)
+    check("the counter's fill flips below the old bar", after.at(*below_bar), FILL)
+
+    # The fill tracks the pointer while the button is still held.
+    held = s.shot().preview_ink()
+    s.drag((27, 18), (67, 18), release=False)
+    during = s.shot()
+    check("the fill updates before the button is released", during.at(*left_of_apex), BACKGROUND)
+    moved = during.preview_ink()
+    check_true("the preview follows a point while it is being dragged",
+               all(moved[i] < 0.97 * held[i] for i in range(4)), "%s, was %s" % (moved, held))
+
+    # Escape abandons the drag in progress.
+    s.key("Escape")
+    cancelled = s.shot()
+    check("Escape puts the dragged point back", cancelled.at(*left_of_apex), FILL)
+    s.xdotool("mouseup", "1")
+
+    # Pressing on empty canvas and dragging moves nothing.
+    s.drag((140, 30), (120, 60))
+    after = s.shot()
+    check("dragging empty canvas changes nothing", after.at(*left_of_apex), FILL)
+    check("dragging empty canvas leaves the legs alone", after.at(*stem), FILL)
+
+
+def test_insert(s):
+    # The crossbar's lower edge runs along y=122. This probe is inside the
+    # bar, 3 px above that edge: within a handle centred on the edge.
+    on_bar_edge = (80, 121.2)
+    spike = (80, 135)        # under the bar; filled once the edge is pulled down
+    bulge = (25, 89)         # left of the left leg's outer edge
+    flare = (135, 89)        # right of the right leg's outer edge
+    in_right_leg = (118, 89) # just inside the right leg's outer edge
+
+    before = s.shot()
+    check("no handle on the crossbar edge to begin with", before.at(*on_bar_edge), FILL)
+    check("nothing under the crossbar to begin with", before.at(*spike), BACKGROUND)
+
+    s.move(80, 122)
+    s.settle()
+    check_not("hovering an edge previews the new point", s.shot().at(*on_bar_edge), FILL)
+
+    s.click(80, 122)
+    after = s.shot()
+    check("clicking an edge inserts a selected point", after.at(*on_bar_edge), ACCENT)
+    check("inserting leaves the fill as it was", after.at(*crossbar), FILL)
+    check("inserting leaves the gap under the bar", after.at(*spike), BACKGROUND)
+
+    s.drag((80, 122), (80, 150))
+    after = s.shot()
+    check("the inserted point drags like any other", after.at(*spike), FILL)
+    check("the shape is still filled", after.at(*stem), FILL)
+    check("the crossbar is still filled", after.at(*crossbar), FILL)
+    check("the counter is still open", after.at(*counter), BACKGROUND)
+    check("the point left the crossbar edge", after.at(*on_bar_edge), FILL)
+
+    # Press on an edge and keep going: insert and drag in one gesture.
+    check("left of the leg is empty", after.at(*bulge), BACKGROUND)
+    s.drag((40.5, 89), (10.5, 89))
+    after = s.shot()
+    check("pressing an edge and dragging pulls a new corner out", after.at(*bulge), FILL)
+    check("the leg below it is still filled", after.at(*stem), FILL)
+
+    # Escape abandons that gesture, insertion included.
+    s.drag((119, 89), (150, 89), release=False)
+    check("a corner is being pulled out of the right leg", s.shot().at(*flare), FILL)
+    s.key("Escape")
+    s.xdotool("mouseup", "1")
+    s.move(150, 30)
+    s.settle()
+    after = s.shot()
+    check("Escape undoes the pull", after.at(*flare), BACKGROUND)
+    check("Escape takes the inserted point out again", after.at(*in_right_leg), FILL)
+
+
+def test_delete(s):
+    foot = (25, 155)           # in the left foot, by the bottom-left corner
+    under_apex = (64, 40)      # in the left leg, under the top-left corner
+    top = (91, 30)             # under the top-right corner
+
+    # A click selects without moving anything; an empty click deselects.
+    s.click(14, 160)
+    check("clicking a point selects it", s.shot().at(14, 160), ACCENT)
+    s.click(140, 30)
+    s.key("Delete")
+    after = s.shot()
+    check("Delete with nothing selected removes nothing", after.at(*foot), FILL)
+    check_not("the deselected point is still there", after.at(14, 160), BACKGROUND)
+    check_not("the deselected point is no longer highlighted", after.at(14, 160), ACCENT)
+
+    check("under the apex is filled", after.at(*under_apex), FILL)
+    s.click(67, 18)
+    s.key("Delete")
+    s.move(150, 30)
+    s.settle()
+    after = s.shot()
+    check("Delete removes the selected corner", after.at(*under_apex), BACKGROUND)
+    check("its handle is gone", after.at(67, 18), BACKGROUND)
+    check("the neighbours are joined and still filled", after.at(*top), FILL)
+    check("the rest of the shape is still filled", after.at(*stem), FILL)
+    check("the crossbar is still filled", after.at(*crossbar), FILL)
+    check("the counter is still open", after.at(*counter), BACKGROUND)
+
+    s.key("Delete")
+    check("Delete does not move on to the next point", s.shot().at(*top), FILL)
+
+    # The counter is a triangle: with a corner fewer it would enclose nothing.
+    s.click(80, 45)
+    s.key("Delete")
+    after = s.shot()
+    check("a triangle keeps all three corners", after.at(*counter), BACKGROUND)
+    check("the refused point stays selected", after.at(80, 45), ACCENT)
+
+    # With a fourth point on its lower edge the counter can spare its apex,
+    # which leaves it flat along y=99.
+    s.click(80, 99)
+    s.click(80, 45)
+    s.key("BackSpace")
+    s.move(150, 30)
+    s.settle()
+    after = s.shot()
+    check("a contour with a point to spare gives one up", after.at(*counter), FILL)
+    check("the counter's apex handle is gone", after.at(80, 45), FILL)
+    check("the shape is still filled", after.at(*stem), FILL)
+
+
+def test_weight(s):
+    # Across the left leg at y=140 the edges are at about x=21.5 and 45.8 in
+    # the light master, which is the fixture, and 12.5 and 51.3 in the heavy.
+    leg_core = (35.5, 140)
+    leg_heavy = (16.5, 140)
+    # The counter's apex is at y=45 (light) and about 67.4 (heavy).
+    apex_heavy = (80, 60)
+    counter = (80, 85)
+
+    def check_weight(shot, name):
+        heavy = name.startswith("heavy")
+        check("%s: the leg is there" % name, shot.at(*leg_core), FILL)
+        check("%s: leg thickness" % name, shot.at(*leg_heavy), FILL if heavy else BACKGROUND)
+        check("%s: counter apex" % name, shot.at(*apex_heavy), FILL if heavy else BACKGROUND)
+        check("%s: the counter is open" % name, shot.at(*counter), BACKGROUND)
+
+    first = s.shot()
+    check_weight(first, "light")
+    check_true("the slider starts at the light end", first.knob() < 0.2 * s.width, first.knob())
+    light_ink = sum(first.preview_ink()[:4])
+
+    # Hold the slider's knob and pull it to either end. The screenshots are
+    # taken with the button still down.
+    s.slide(0.1)
+    s.xdotool("mousedown", "1")
+    s.slide(0.5)
+    partway = s.shot()
+    check("the counter shrinks as the slider is dragged", partway.at(80, 52), FILL)
+    check("partway to heavy it is not yet the heavy counter", partway.at(80, 62), BACKGROUND)
+    partway_ink = sum(partway.preview_ink()[:4])
+    s.slide(1.0)
+    heavy = s.shot()
+    check_weight(heavy, "heavy")
+    heavy_ink = heavy.preview_ink()
+    check_true("the preview string is set in the heavy blend", sum(heavy_ink[:4]) > 1.3 * light_ink,
+               "%s, light was %s" % (heavy_ink, light_ink))
+    check_true("and keeps to its line", min(heavy_ink[:4]) > 100 and heavy_ink[4] == 0, heavy_ink)
+    check_true("the preview thickens as the slider is dragged",
+               1.1 * light_ink < partway_ink < 0.9 * sum(heavy_ink[:4]),
+               "%s between %s and %s" % (partway_ink, light_ink, sum(heavy_ink[:4])))
+    s.slide(0.0)
+    again = s.shot()
+    check_weight(again, "light again")
+    check_true("the preview is back to the light blend", again.preview() == first.preview())
+    s.xdotool("mouseup", "1")
+
+    # At the heavy end, pull the heavy master's top-left corner out to the left.
+    spread_heavy = (45, 30)
+    s.key("End")
+    check("heavy: left of the apex is empty", s.shot().at(*spread_heavy), BACKGROUND)
+    s.drag((62.3, 18), (32.3, 18))
+    check("heavy: the corner drags", s.shot().at(*spread_heavy), FILL)
+    s.key("Home")
+    after = s.shot()
+    check_weight(after, "light")
+    check("an edit at the heavy end leaves the light master alone", after.at(55, 30), BACKGROUND)
+    check_not("light: its corner handle is where it was", after.at(67, 18), BACKGROUND)
+    s.slide(0.5)
+    s.xdotool("click", "1")
+    s.settle()
+    after = s.shot()
+    check("halfway, the corner is halfway between the masters", after.at(53, 30), FILL)
+    check("halfway, it has not gone all the way", after.at(40, 30), BACKGROUND)
+
+    # At the light end, add a corner to the crossbar's lower edge and pull it
+    # down. The heavy master gains the corner too, still on its own edge.
+    spike_light = (80, 135)
+    gap_heavy = (80, 140)
+    s.key("Home")
+    s.drag((80, 122), (80, 150))
+    check("light: an inserted corner drags out", s.shot().at(*spike_light), FILL)
+    s.key("End")
+    after = s.shot()
+    check("heavy: the same edge is still straight", after.at(*gap_heavy), BACKGROUND)
+    check_not("heavy: the inserted corner sits on that edge", after.at(80, 124.5), FILL)
+    check("heavy: still filled", after.at(*leg_core), FILL)
+    check("heavy: counter still open", after.at(*counter), BACKGROUND)
+
+    # Deleting it at the heavy end takes it out of the light master as well.
+    s.click(80, 125.3)
+    s.key("Delete")
+    s.move(150, 30)
+    s.settle()
+    check("heavy: the corner is deleted", s.shot().at(80, 124.5), FILL)
+    s.key("Home")
+    after = s.shot()
+    check("light: the corner is deleted there too", after.at(*spike_light), BACKGROUND)
+    check("light: still filled", after.at(*leg_core), FILL)
+    check("light: counter still open", after.at(*counter), BACKGROUND)
+
+
+def saved_weight(path):
+    with open(path) as saved:
+        for line in saved:
+            if line.startswith("weight="):
+                return float(line.split("=", 1)[1])
+    return None
+
+
+def test_save(s):
+    parked = (5, 5)  # a corner of the canvas, away from every handle and edge
+    saved = os.path.join(s.tmp, "glyph-A.glyph")
+
+    def files():
+        return sorted(name for name in os.listdir(s.tmp) if not name.endswith(".png"))
+
+    def rest():
+        """Leaves the window as a fresh one would be: nothing selected or hovered."""
+        s.click(*parked)
+
+    def reopen():
+        s.quit()
+        s.open(saved)
+        s.move(*parked)
+        s.settle()
+
+    check_true("a glyph started from an SVG has no file yet",
+               s.title() == "Untitled, from glyph-A.svg — glyph editor", s.title())
+
+    # Change both masters and their points, away from either end of the slider.
+    s.slide(0.1)
+    s.xdotool("mousedown", "1")
+    s.slide(0.6)
+    s.xdotool("mouseup", "1")
+    s.drag((64, 18), (40, 30))       # the top-left corner
+    s.drag((80, 124.1), (80, 145))   # a new corner on the crossbar's lower edge
+    s.click(118, 160)                # the right foot's inner corner
+    s.key("BackSpace")
+    rest()
+    time.sleep(0.6)
+    before = s.shot()
+    check_not("the glyph was edited", before.at(50, 40), BACKGROUND)
+    check_true("the title marks unsaved changes",
+               s.title() == "• Untitled, from glyph-A.svg — glyph editor", s.title())
+    check_true("nothing is written until asked", files() == ["glyph-A.svg"], files())
+
+    # The first Ctrl+S asks where, offering a name beside the SVG.
+    s.xdotool("key", "ctrl+s")
+    check_true("the first save asks for a file", s.focus_dialog() == "Save Glyph")
+    s.answer_dialog("Return")
+    check_true("Ctrl+S writes one file", files() == ["glyph-A.glyph", "glyph-A.svg"], files())
+    check_true("the title names the saved file", s.title() == "glyph-A.glyph — glyph editor", s.title())
+    with open(s.svg, "rb") as copy, open(os.path.join(FIXTURES, "glyph-A.svg"), "rb") as fixture:
+        check_true("the SVG is not written to", copy.read() == fixture.read())
+    with open(saved) as document:
+        keys = sorted(line.split("=")[0] for line in document if "=" in line)
+    check_true("the file holds both masters and the slider position",
+               keys == ["fill-rule", "heavy", "light", "viewbox", "weight"], keys)
+
+    # Opening that file brings everything back.
+    reopen()
+    after = s.shot()
+    check_true("reopening restores the blended glyph exactly", after.canvas() == before.canvas())
+    check_true("and the preview string", after.preview() == before.preview())
+    check_true("reopening restores the slider position", abs(after.knob() - before.knob()) <= 1,
+               "%s, was %s" % (after.knob(), before.knob()))
+    check_true("the restored slider is where it was put", 0.5 * s.width < after.knob() < 0.75 * s.width,
+               after.knob())
+    check_true("a reopened glyph has nothing to save", s.title() == "glyph-A.glyph — glyph editor", s.title())
+
+    # Both masters came back, not just the blend: each end shows what the
+    # edits left there.
+    s.key("Home")
+    light = s.shot()
+    s.key("End")
+    heavy = s.shot()
+    check_not("light: the dragged corner moved it", light.at(50, 40), BACKGROUND)
+    check_not("heavy: the dragged corner moved it", heavy.at(50, 40), BACKGROUND)
+    check_true("the masters still differ", light.canvas() != heavy.canvas())
+    check_true("moving the slider is a change to save", s.title().startswith("• "), s.title())
+
+    # From now on Ctrl+S writes the same file without asking.
+    check_true("the slider position on disk is the old one", 0.5 < saved_weight(saved) < 0.75,
+               saved_weight(saved))
+    s.xdotool("key", "ctrl+s")
+    s.settle()
+    check_true("saving again does not ask", s.dialogs() == [], s.dialogs())
+    check_true("saving again updates the file", saved_weight(saved) == 1.0, saved_weight(saved))
+    check_true("saving clears the mark", s.title() == "glyph-A.glyph — glyph editor", s.title())
+    check_true("there is still one file", files() == ["glyph-A.glyph", "glyph-A.svg"], files())
+
+    # Changes that were not saved do not come back.
+    s.key("Home")
+    s.drag((14, 160), (5, 120))
+    time.sleep(0.6)
+    reopen()
+    after = s.shot()
+    check_true("unsaved changes are not kept", after.canvas() == heavy.canvas())
+    check_true("the slider is where it was last saved", after.knob() > 0.8 * s.width, after.knob())
+
+    # Closing with unsaved changes asks first. Escape keeps the window.
+    s.key("Home")
+    s.request_close()
+    check_true("closing with unsaved changes asks", len(s.dialogs()) == 1, s.dialogs())
+    s.focus_dialog()
+    s.answer_dialog("Escape")
+    check_true("cancelling keeps the editor open", s.exited(0.5) is None and s.dialogs() == [])
+    check_true("and keeps the changes unsaved", s.title().startswith("• ") and saved_weight(saved) == 1.0)
+
+    # Saving from that question writes the file and closes.
+    s.request_close()
+    s.focus_dialog()
+    s.answer_dialog("Return")
+    check_true("choosing Save closes the editor", s.exited() == 0)
+    check_true("after saving", saved_weight(saved) == 0.0, saved_weight(saved))
+    reopen()
+    after = s.shot()
+    check_true("what was saved on the way out comes back", after.canvas() == light.canvas())
+    check_true("with the slider at the light end", after.knob() < 0.2 * s.width, after.knob())
+
+    # Closing without saving leaves the file as it was.
+    s.key("End")
+    s.request_close()
+    s.focus_dialog()
+    s.answer_dialog("alt+w")
+    check_true("choosing Close without Saving closes the editor", s.exited() == 0)
+    check_true("and leaves the file alone", saved_weight(saved) == 0.0, saved_weight(saved))
+
+    # With nothing to save, closing just closes.
+    reopen()
+    s.request_close()
+    check_true("closing an unchanged glyph does not ask", s.exited() == 0)
+
+    # A file that is neither an SVG nor a saved glyph is refused.
+    broken = os.path.join(s.tmp, "broken.glyph")
+    with open(broken, "w") as document:
+        document.write("[glyph]\nviewbox=0 0 160 180\nfill-rule=evenodd\nweight=0.5\nlight=M0 0 L4 0 L4 4 Z\n")
+    refused = subprocess.run([EDITOR, broken], env=s.env, capture_output=True, text=True, timeout=20)
+    check_true("an unusable file is refused", refused.returncode == 1, refused.returncode)
+    check_true("the refusal names the file", "broken.glyph" in refused.stderr, refused.stderr)
+
+
+def main():
+    if not os.path.exists(EDITOR):
+        sys.exit("build/glyph-editor is missing; run `make` first")
+    fixtures = sorted(os.listdir(FIXTURES))
+    scenarios = (test_drag, test_insert, test_delete, test_weight, test_save)
+    # Naming scenarios on the command line runs just those.
+    for scenario in [s for s in scenarios if s.__name__ in sys.argv[1:]] or scenarios:
+        print("# %s" % scenario.__name__, flush=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Session(tmp, scenario.__name__)
+            try:
+                scenario(session)
+            finally:
+                session.close()
+    check_true("the tests left fixtures/ alone", sorted(os.listdir(FIXTURES)) == fixtures)
+    if failures:
+        sys.exit("%d check(s) failed" % len(failures))
+    print("all interaction checks passed")
+
+
+if __name__ == "__main__":
+    main()

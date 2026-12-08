@@ -1,0 +1,654 @@
+#include <gtk/gtk.h>
+#include <math.h>
+#include <string.h>
+
+#include "blend.h"
+#include "glyph.h"
+
+#define DEFAULT_GLYPH "fixtures/glyph-A.svg"
+#define CANVAS_WIDTH 720   /* initial size; the canvas follows the window */
+#define CANVAS_HEIGHT 720
+#define PREVIEW_LENGTH 4   /* the preview string is the glyph this many times: AAAA */
+#define PREVIEW_HEIGHT 72  /* height of the preview strip, in pixels */
+#define PREVIEW_MARGIN 10.0 /* space kept around the preview string, in pixels */
+#define MARGIN 48.0        /* space kept around the glyph's viewBox, in pixels */
+#define HANDLE_HALF 4.5    /* half the side of a corner handle */
+#define HIT_RADIUS 11.0    /* how close the pointer must be to pick a handle */
+#define EDGE_RADIUS 6.0    /* how close the pointer must be to pick an edge */
+#define DRAG_THRESHOLD 3.0 /* pointer travel before a press becomes a drag */
+#define DOCUMENT_SUFFIX ".glyph"
+#define NO_POINT ((gsize)-1)
+
+typedef struct {
+    Blend *blend;
+    GtkWidget *window;
+    GtkWidget *area;
+    GtkWidget *preview;
+
+    char *document_path;      /* the file Ctrl+S writes, or NULL until one is chosen */
+    char *source_path;        /* the SVG an unsaved document was started from */
+    gboolean modified;        /* there are changes Ctrl+S has not written */
+    gboolean asking_to_close;
+
+    gboolean pointer_inside;
+    double pointer_x, pointer_y;
+
+    gsize selected;           /* the point Delete removes */
+    gsize hover;              /* handle under the pointer */
+    gboolean hover_edge;      /* the pointer is over an edge, clear of any handle */
+    gsize edge;               /* that edge */
+    double edge_t;            /* how far along it a press would insert a point */
+
+    gsize drag;               /* handle held by the pointer */
+    gboolean drag_moved;      /* the pointer has travelled past DRAG_THRESHOLD */
+    gboolean drag_inserted;   /* the held point was created by this press */
+    gboolean drag_from_modified; /* the document already had unsaved changes */
+    GlyphPoint drag_origin_light; /* where the held point was picked up, */
+    GlyphPoint drag_origin_heavy; /* in each master */
+    double press_x, press_y;
+    double grab_dx, grab_dy;  /* pointer minus handle centre at pick-up, in pixels */
+} Editor;
+
+/* Maps glyph units to widget pixels: pixel = unit * scale + offset. */
+typedef struct {
+    double scale, off_x, off_y;
+} View;
+
+/* What to call the document: its file, or the SVG it was started from. */
+static char *document_name(const Editor *ed)
+{
+    if (ed->document_path != NULL)
+        return g_path_get_basename(ed->document_path);
+    char *source = g_path_get_basename(ed->source_path);
+    char *name = g_strdup_printf("Untitled, from %s", source);
+    g_free(source);
+    return name;
+}
+
+static void update_title(Editor *ed)
+{
+    char *name = document_name(ed);
+    /* The dot marks changes that Ctrl+S has not written yet. */
+    char *title = g_strdup_printf("%s%s — glyph editor", ed->modified ? "• " : "", name);
+    gtk_window_set_title(GTK_WINDOW(ed->window), title);
+    g_free(title);
+    g_free(name);
+}
+
+/* Call with TRUE after any change to the masters or the weight. */
+static void set_modified(Editor *ed, gboolean modified)
+{
+    if (ed->modified != modified) {
+        ed->modified = modified;
+        update_title(ed);
+    }
+}
+
+/* Asks where a document that has no file yet should be saved, offering a
+ * name beside the SVG it was started from. NULL means the user backed out. */
+static char *choose_document_path(Editor *ed)
+{
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Save Glyph", GTK_WINDOW(ed->window), GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_ACCEPT, NULL);
+    GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+    gtk_file_chooser_set_do_overwrite_confirmation(chooser, TRUE);
+
+    char *folder = g_path_get_dirname(ed->source_path);
+    char *source = g_path_get_basename(ed->source_path);
+    gsize stem = strlen(source);
+    if (stem > 4 && g_ascii_strcasecmp(source + stem - 4, ".svg") == 0)
+        stem -= 4;
+    char *name = g_strdup_printf("%.*s" DOCUMENT_SUFFIX, (int)stem, source);
+    gtk_file_chooser_set_current_folder(chooser, folder);
+    gtk_file_chooser_set_current_name(chooser, name);
+    g_free(name);
+    g_free(source);
+    g_free(folder);
+
+    char *path = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT)
+        path = gtk_file_chooser_get_filename(chooser);
+    gtk_widget_destroy(dialog);
+    return path;
+}
+
+/* Writes both masters and the weight to the document's file, asking for one
+ * the first time. Returns whether the document is now saved. */
+static gboolean save_document(Editor *ed)
+{
+    char *path = ed->document_path != NULL ? g_strdup(ed->document_path) : choose_document_path(ed);
+    if (path == NULL)
+        return FALSE;
+
+    char *text = blend_serialize(ed->blend);
+    GError *error = NULL;
+    gboolean saved = g_file_set_contents(path, text, -1, &error);
+    g_free(text);
+
+    if (saved) {
+        g_free(ed->document_path);
+        ed->document_path = path;
+        ed->modified = FALSE;
+        update_title(ed);
+    } else {
+        GtkWidget *dialog = gtk_message_dialog_new(
+            GTK_WINDOW(ed->window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+            "The glyph could not be saved");
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", error->message);
+        gtk_dialog_run(GTK_DIALOG(dialog));
+        gtk_widget_destroy(dialog);
+        g_error_free(error);
+        g_free(path);
+    }
+    return saved;
+}
+
+/* Call after anything that changes the blend or how it is shown. */
+static void queue_redraw(Editor *ed)
+{
+    gtk_widget_queue_draw(ed->area);
+    gtk_widget_queue_draw(ed->preview);
+}
+
+static View editor_view(const Editor *ed)
+{
+    const Glyph *g = ed->blend->instance;
+    double width = gtk_widget_get_allocated_width(ed->area);
+    double height = gtk_widget_get_allocated_height(ed->area);
+    double avail_w = MAX(width - 2 * MARGIN, 1.0);
+    double avail_h = MAX(height - 2 * MARGIN, 1.0);
+
+    View v;
+    v.scale = MIN(avail_w / g->view_w, avail_h / g->view_h);
+    v.off_x = (width - g->view_w * v.scale) / 2 - g->view_x * v.scale;
+    v.off_y = (height - g->view_h * v.scale) / 2 - g->view_y * v.scale;
+    return v;
+}
+
+static gsize handle_at(const Editor *ed, double px, double py)
+{
+    View v = editor_view(ed);
+    gsize index;
+    if (glyph_nearest_point(ed->blend->instance, (px - v.off_x) / v.scale, (py - v.off_y) / v.scale,
+                            HIT_RADIUS / v.scale, &index))
+        return index;
+    return NO_POINT;
+}
+
+static gboolean edge_at(const Editor *ed, double px, double py, gsize *edge, double *t)
+{
+    View v = editor_view(ed);
+    return glyph_nearest_edge(ed->blend->instance, (px - v.off_x) / v.scale,
+                              (py - v.off_y) / v.scale, EDGE_RADIUS / v.scale, edge, t);
+}
+
+static void update_cursor(Editor *ed)
+{
+    GdkWindow *window = gtk_widget_get_window(ed->area);
+    if (window == NULL)
+        return;
+
+    const char *name = ed->drag != NO_POINT    ? "grabbing"
+                       : ed->hover != NO_POINT ? "grab"
+                       : ed->hover_edge        ? "crosshair"
+                                               : NULL;
+    GdkCursor *cursor = name ? gdk_cursor_new_from_name(gdk_window_get_display(window), name) : NULL;
+    gdk_window_set_cursor(window, cursor);
+    g_clear_object(&cursor);
+}
+
+static void set_pointer(Editor *ed, double px, double py)
+{
+    ed->pointer_x = px;
+    ed->pointer_y = py;
+    ed->pointer_inside = px >= 0 && py >= 0 && px < gtk_widget_get_allocated_width(ed->area) &&
+                         py < gtk_widget_get_allocated_height(ed->area);
+}
+
+/* Works out what the pointer is over. Call after the pointer moves and after
+ * anything that moves, adds or removes points under it. */
+static void refresh_hover(Editor *ed)
+{
+    ed->hover = NO_POINT;
+    ed->hover_edge = FALSE;
+    if (ed->drag == NO_POINT && ed->pointer_inside) {
+        ed->hover = handle_at(ed, ed->pointer_x, ed->pointer_y);
+        if (ed->hover == NO_POINT)
+            ed->hover_edge = edge_at(ed, ed->pointer_x, ed->pointer_y, &ed->edge, &ed->edge_t);
+    }
+    update_cursor(ed);
+    queue_redraw(ed);
+}
+
+static void draw_handle(cairo_t *cr, View v, GlyphPoint point, double half, gboolean filled,
+                        double alpha)
+{
+    double x = floor(point.x * v.scale + v.off_x) + 0.5;
+    double y = floor(point.y * v.scale + v.off_y) + 0.5;
+
+    cairo_rectangle(cr, x - half, y - half, 2 * half, 2 * half);
+    if (filled)
+        cairo_set_source_rgba(cr, 0.145, 0.388, 0.922, alpha);
+    else
+        cairo_set_source_rgba(cr, 1, 1, 1, alpha);
+    cairo_fill_preserve(cr);
+    if (filled)
+        cairo_set_source_rgba(cr, 1, 1, 1, alpha);
+    else
+        cairo_set_source_rgba(cr, 0.145, 0.388, 0.922, alpha);
+    cairo_set_line_width(cr, 1.5);
+    cairo_stroke(cr);
+}
+
+/* Adds the glyph's contours to the current path, ready to fill. */
+static void trace_outline(cairo_t *cr, const Glyph *g, View v)
+{
+    for (gsize c = 0; c < g->n_contours; c++) {
+        gsize end = glyph_contour_end(g, c);
+        for (gsize i = g->contour_starts[c]; i < end; i++) {
+            double x = g->points[i].x * v.scale + v.off_x;
+            double y = g->points[i].y * v.scale + v.off_y;
+            if (i == g->contour_starts[c])
+                cairo_move_to(cr, x, y);
+            else
+                cairo_line_to(cr, x, y);
+        }
+        cairo_close_path(cr);
+    }
+    cairo_set_fill_rule(cr, g->even_odd ? CAIRO_FILL_RULE_EVEN_ODD : CAIRO_FILL_RULE_WINDING);
+}
+
+static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
+{
+    Editor *ed = data;
+    const Glyph *g = ed->blend->instance;
+    View v = editor_view(ed);
+
+    cairo_set_source_rgb(cr, 0.957, 0.949, 0.933);
+    cairo_paint(cr);
+
+    trace_outline(cr, g, v);
+    cairo_set_source_rgb(cr, 0.118, 0.129, 0.149);
+    cairo_fill_preserve(cr);
+
+    /* The outline keeps edges visible where the fill collapses or cancels out. */
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_source_rgb(cr, 0.145, 0.388, 0.922);
+    cairo_stroke(cr);
+
+    /* A faint handle previews the point a press on this edge would insert. */
+    if (ed->hover_edge)
+        draw_handle(cr, v, glyph_edge_point(g, ed->edge, ed->edge_t), HANDLE_HALF, FALSE, 0.75);
+
+    for (gsize i = 0; i < g->n_points; i++) {
+        gboolean prominent = i == ed->drag || i == ed->hover;
+        draw_handle(cr, v, g->points[i], prominent ? HANDLE_HALF + 1.5 : HANDLE_HALF,
+                    i == ed->selected, 1.0);
+    }
+
+    return FALSE;
+}
+
+/* Sets a short string in the blend as it stands, at something like text
+ * size. Each glyph takes the width of its view box, so the string shows how
+ * the glyph sits beside itself. */
+static gboolean on_draw_preview(GtkWidget *widget, cairo_t *cr, gpointer data)
+{
+    Editor *ed = data;
+    const Glyph *g = ed->blend->instance;
+    double width = gtk_widget_get_allocated_width(widget);
+    double height = gtk_widget_get_allocated_height(widget);
+
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+
+    View v;
+    v.scale = MAX(height - 2 * PREVIEW_MARGIN, 1.0) / g->view_h;
+    v.off_y = PREVIEW_MARGIN - g->view_y * v.scale;
+    double advance = g->view_w * v.scale;
+    /* Centred, or from the left edge when the strip is too narrow. */
+    double left = MAX((width - PREVIEW_LENGTH * advance) / 2, PREVIEW_MARGIN);
+
+    cairo_set_source_rgb(cr, 0.118, 0.129, 0.149);
+    for (int i = 0; i < PREVIEW_LENGTH; i++) {
+        v.off_x = left + i * advance - g->view_x * v.scale;
+        /* Filled one at a time, so that glyphs reaching past their view box
+         * overlap their neighbours instead of cancelling them out. */
+        trace_outline(cr, g, v);
+        cairo_fill(cr);
+    }
+    return FALSE;
+}
+
+static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    Editor *ed = data;
+    if (event->type != GDK_BUTTON_PRESS || event->button != GDK_BUTTON_PRIMARY)
+        return FALSE;
+    set_pointer(ed, event->x, event->y);
+
+    gboolean inserted = FALSE;
+    gsize index = handle_at(ed, event->x, event->y);
+    if (index == NO_POINT) {
+        gsize edge;
+        double t;
+        if (edge_at(ed, event->x, event->y, &edge, &t)) {
+            index = blend_insert_point(ed->blend, edge, t);
+            inserted = TRUE;
+        }
+    }
+
+    ed->selected = index;
+    if (index != NO_POINT) {
+        ed->drag_from_modified = ed->modified;
+        if (inserted)
+            set_modified(ed, TRUE);
+        View v = editor_view(ed);
+        GlyphPoint point = ed->blend->instance->points[index];
+        ed->drag = index;
+        ed->drag_moved = FALSE;
+        ed->drag_inserted = inserted;
+        ed->drag_origin_light = ed->blend->light->points[index];
+        ed->drag_origin_heavy = ed->blend->heavy->points[index];
+        ed->press_x = event->x;
+        ed->press_y = event->y;
+        /* Keeping the pick-up offset stops the point jumping to the pointer. */
+        ed->grab_dx = event->x - (point.x * v.scale + v.off_x);
+        ed->grab_dy = event->y - (point.y * v.scale + v.off_y);
+    }
+    refresh_hover(ed);
+    return TRUE;
+}
+
+static gboolean on_motion(GtkWidget *widget, GdkEventMotion *event, gpointer data)
+{
+    Editor *ed = data;
+    set_pointer(ed, event->x, event->y);
+    if (ed->drag == NO_POINT) {
+        refresh_hover(ed);
+        return FALSE;
+    }
+
+    /* A click that selects a point, or inserts one, must not nudge it. */
+    if (!ed->drag_moved) {
+        if (hypot(event->x - ed->press_x, event->y - ed->press_y) < DRAG_THRESHOLD)
+            return TRUE;
+        ed->drag_moved = TRUE;
+    }
+
+    /* The view does not follow the points, so a point dropped outside the
+     * window could never be picked up again. */
+    View v = editor_view(ed);
+    double px = CLAMP(event->x - ed->grab_dx, 0.0, (double)gtk_widget_get_allocated_width(widget));
+    double py = CLAMP(event->y - ed->grab_dy, 0.0, (double)gtk_widget_get_allocated_height(widget));
+    GlyphPoint target = {(px - v.off_x) / v.scale, (py - v.off_y) / v.scale};
+    blend_move_point(ed->blend, ed->drag, target);
+    set_modified(ed, TRUE);
+    queue_redraw(ed);
+    return TRUE;
+}
+
+static gboolean on_button_release(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    Editor *ed = data;
+    if (event->button != GDK_BUTTON_PRIMARY || ed->drag == NO_POINT)
+        return FALSE;
+    set_pointer(ed, event->x, event->y);
+    ed->drag = NO_POINT;
+    refresh_hover(ed);
+    return TRUE;
+}
+
+static gboolean on_leave(GtkWidget *widget, GdkEventCrossing *event, gpointer data)
+{
+    Editor *ed = data;
+    if (ed->drag == NO_POINT) {
+        ed->pointer_inside = FALSE;
+        refresh_hover(ed);
+    }
+    return FALSE;
+}
+
+static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Editor *ed = data;
+
+    switch (event->keyval) {
+    case GDK_KEY_Escape:
+        /* Abandons the press in progress: a held point goes back where it
+         * was picked up, and one the press inserted is taken out again. */
+        if (ed->drag == NO_POINT)
+            return FALSE;
+        if (ed->drag_inserted) {
+            blend_delete_point(ed->blend, ed->drag);
+            ed->selected = NO_POINT;
+        } else {
+            blend_restore_point(ed->blend, ed->drag, ed->drag_origin_light, ed->drag_origin_heavy);
+        }
+        ed->drag = NO_POINT;
+        /* Everything the press changed has been undone. */
+        set_modified(ed, ed->drag_from_modified);
+        refresh_hover(ed);
+        return TRUE;
+
+    case GDK_KEY_Delete:
+    case GDK_KEY_KP_Delete:
+    case GDK_KEY_BackSpace:
+        if (ed->selected == NO_POINT)
+            return FALSE;
+        if (!blend_delete_point(ed->blend, ed->selected)) {
+            /* The contour is down to the fewest points that enclose an area. */
+            gtk_widget_error_bell(ed->area);
+            return TRUE;
+        }
+        ed->selected = NO_POINT;
+        ed->drag = NO_POINT;
+        set_modified(ed, TRUE);
+        refresh_hover(ed);
+        return TRUE;
+
+    default:
+        return FALSE;
+    }
+}
+
+static void on_weight_changed(GtkRange *range, gpointer data)
+{
+    Editor *ed = data;
+    /* A held point is let go: it would no longer be under the pointer. */
+    ed->drag = NO_POINT;
+    blend_set_weight(ed->blend, gtk_range_get_value(range));
+    set_modified(ed, TRUE);
+    refresh_hover(ed);
+}
+
+static gboolean on_save_shortcut(GtkAccelGroup *group, GObject *window, guint keyval,
+                                 GdkModifierType modifiers, gpointer data)
+{
+    Editor *ed = data;
+    ed->drag = NO_POINT;
+    refresh_hover(ed);
+    save_document(ed);
+    return TRUE;
+}
+
+/* Closing with unsaved changes asks first. Returning TRUE keeps the window. */
+static gboolean on_delete_event(GtkWidget *window, GdkEvent *event, gpointer data)
+{
+    Editor *ed = data;
+    if (!ed->modified)
+        return FALSE;
+    if (ed->asking_to_close)
+        return TRUE;
+
+    char *name = document_name(ed);
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(window), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+        "Save changes to “%s” before closing?", name);
+    g_free(name);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+                                             "Changes that are not saved will be lost.");
+    gtk_dialog_add_buttons(GTK_DIALOG(dialog), "Close _without Saving", GTK_RESPONSE_REJECT,
+                           "_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
+
+    ed->asking_to_close = TRUE;
+    int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    ed->asking_to_close = FALSE;
+
+    if (response == GTK_RESPONSE_REJECT)
+        return FALSE;
+    if (response == GTK_RESPONSE_ACCEPT)
+        return !save_document(ed);
+    return TRUE;
+}
+
+/* Reads either kind of file the editor opens: a document saved with Ctrl+S,
+ * which brings back both masters and the weight, or an SVG outline to start
+ * a new document from. */
+static Blend *open_file(const char *path, gboolean *is_document)
+{
+    GError *error = NULL;
+    char *text;
+    if (!g_file_get_contents(path, &text, NULL, &error)) {
+        g_printerr("%s\n", error->message);
+        g_error_free(error);
+        return NULL;
+    }
+
+    const char *start = text;
+    if (g_str_has_prefix(start, "\xEF\xBB\xBF"))
+        start += 3;
+    while (g_ascii_isspace(*start))
+        start++;
+    *is_document = *start != '<';
+
+    Blend *blend = NULL;
+    if (*is_document) {
+        blend = blend_parse(text, &error);
+        if (blend == NULL)
+            g_prefix_error(&error, "not an SVG or a saved glyph: ");
+    } else {
+        Glyph *outline = glyph_parse_svg(text, -1, &error);
+        if (outline != NULL) {
+            blend = blend_new(outline);
+            glyph_free(outline);
+        }
+    }
+    g_free(text);
+
+    if (blend == NULL) {
+        g_printerr("%s: %s\n", path, error->message);
+        g_error_free(error);
+    }
+    return blend;
+}
+
+/* Without an argument, open the bundled A from the working directory or,
+ * failing that, from the checkout the binary was built in. */
+static char *default_glyph_path(void)
+{
+    if (g_file_test(DEFAULT_GLYPH, G_FILE_TEST_EXISTS))
+        return g_strdup(DEFAULT_GLYPH);
+
+    char *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (exe != NULL) {
+        char *dir = g_path_get_dirname(exe);
+        char *path = g_build_filename(dir, "..", DEFAULT_GLYPH, NULL);
+        g_free(dir);
+        g_free(exe);
+        if (g_file_test(path, G_FILE_TEST_EXISTS))
+            return path;
+        g_free(path);
+    }
+    return g_strdup(DEFAULT_GLYPH);
+}
+
+int main(int argc, char **argv)
+{
+    gtk_init(&argc, &argv);
+
+    if (argc > 2) {
+        g_printerr("usage: %s [outline.svg | saved" DOCUMENT_SUFFIX "]\n", argv[0]);
+        return 2;
+    }
+    char *given = argc == 2 ? g_strdup(argv[1]) : default_glyph_path();
+    char *path = g_canonicalize_filename(given, NULL);
+    g_free(given);
+
+    Editor ed = {.selected = NO_POINT, .hover = NO_POINT, .drag = NO_POINT};
+    gboolean is_document;
+    ed.blend = open_file(path, &is_document);
+    if (ed.blend == NULL) {
+        g_free(path);
+        return 1;
+    }
+    if (is_document)
+        ed.document_path = path;
+    else
+        ed.source_path = path;
+
+    ed.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *window = ed.window;
+    update_title(&ed);
+    g_signal_connect(window, "delete-event", G_CALLBACK(on_delete_event), &ed);
+    g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(window, "key-press-event", G_CALLBACK(on_key_press), &ed);
+
+    GtkAccelGroup *shortcuts = gtk_accel_group_new();
+    gtk_accel_group_connect(shortcuts, GDK_KEY_s, GDK_CONTROL_MASK, 0,
+                            g_cclosure_new(G_CALLBACK(on_save_shortcut), &ed, NULL));
+    gtk_window_add_accel_group(GTK_WINDOW(window), shortcuts);
+
+    ed.area = gtk_drawing_area_new();
+    gtk_widget_add_events(ed.area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                                       GDK_POINTER_MOTION_MASK | GDK_LEAVE_NOTIFY_MASK);
+    g_signal_connect(ed.area, "draw", G_CALLBACK(on_draw), &ed);
+    g_signal_connect(ed.area, "button-press-event", G_CALLBACK(on_button_press), &ed);
+    g_signal_connect(ed.area, "button-release-event", G_CALLBACK(on_button_release), &ed);
+    g_signal_connect(ed.area, "motion-notify-event", G_CALLBACK(on_motion), &ed);
+    g_signal_connect(ed.area, "leave-notify-event", G_CALLBACK(on_leave), &ed);
+
+    ed.preview = gtk_drawing_area_new();
+    gtk_widget_set_size_request(ed.preview, -1, PREVIEW_HEIGHT);
+    g_signal_connect(ed.preview, "draw", G_CALLBACK(on_draw_preview), &ed);
+
+    GtkWidget *weight = gtk_scale_new(
+        GTK_ORIENTATION_HORIZONTAL,
+        gtk_adjustment_new(ed.blend->weight, 0.0, 1.0, 0.01, 0.1, 0.0));
+    gtk_scale_set_draw_value(GTK_SCALE(weight), FALSE);
+    gtk_widget_set_tooltip_text(weight, "Weight");
+    atk_object_set_name(gtk_widget_get_accessible(weight), "Weight");
+    g_signal_connect(weight, "value-changed", G_CALLBACK(on_weight_changed), &ed);
+
+    GtkWidget *weight_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    g_object_set(weight_row, "margin", 10, "margin-start", 16, "margin-end", 16, NULL);
+    gtk_box_pack_start(GTK_BOX(weight_row), gtk_label_new("Light"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(weight_row), weight, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(weight_row), gtk_label_new("Heavy"), FALSE, FALSE, 0);
+
+    GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_pack_start(GTK_BOX(layout), ed.area, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(layout), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(layout), ed.preview, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(layout), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(layout), weight_row, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(window), layout);
+
+    /* Size the window so the canvas starts out at its intended size. */
+    gtk_widget_show_all(layout);
+    int controls_height;
+    gtk_widget_get_preferred_height(layout, NULL, &controls_height);
+    gtk_window_set_default_size(GTK_WINDOW(window), CANVAS_WIDTH, CANVAS_HEIGHT + controls_height);
+
+    gtk_widget_show_all(window);
+    gtk_main();
+
+    blend_free(ed.blend);
+    g_free(ed.document_path);
+    g_free(ed.source_path);
+    return 0;
+}
