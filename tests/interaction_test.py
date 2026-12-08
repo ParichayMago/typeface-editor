@@ -163,6 +163,54 @@ class Session:
         self.canvas_height = canvas_height
         self.slider_y = self.y + (preview_bottom + self.height) // 2
 
+        # The slider's row ends with "Heavy", the weight's number and the
+        # Masters button, each after a gap. The number's part of the row is
+        # all that lies between the other two, so that it holds the number
+        # however wide it is.
+        self.readout_top = preview_bottom + 4
+        plain = first.pixel(self.x + 2, self.slider_y)
+
+        def inked(x):
+            return any(
+                first.pixel(self.x + x, self.y + row) != plain for row in range(self.readout_top, self.height)
+            )
+
+        def run_ending_by(x):
+            """The last stretch of the row, at or left of x, that is drawn
+            on: its first and last columns. Gaps under 8 px are part of it."""
+            while x > 0 and not inked(x):
+                x -= 1
+            first_inked = last_inked = x
+            gap = 0
+            while x > 0 and gap < 8:
+                x -= 1
+                if inked(x):
+                    first_inked, gap = x, 0
+                else:
+                    gap += 1
+            return first_inked, last_inked
+
+        button = run_ending_by(self.width - 1)
+        number = run_ending_by(button[0] - 1)
+        heavy = run_ending_by(number[0] - 1)
+        if not 0 < heavy[1] < number[0] <= number[1] < button[0] < button[1]:
+            raise RuntimeError(
+                "could not find the weight's number and the Masters button beside the slider (%s, %s, %s)"
+                % (heavy, number, button)
+            )
+        self.readout_left, self.readout_right = heavy[1] + 3, button[0] - 2
+        # The track is the stretch drawn on before "Heavy". The knob stops
+        # with its edge at either end of it, so its middle travels between
+        # points half a knob in from them.
+        track = run_ending_by(heavy[0] - 1)
+        white = first.knob_run()
+        half_knob = (white[1] - white[0]) / 2 + 1.5  # its white, and its rim
+        self.track_left, self.track_right = track[0] + half_knob, track[1] - half_knob
+        if not 0 < track[0] < self.track_left < self.track_right < heavy[0]:
+            raise RuntimeError("could not find the slider's track (%s before %s)" % (track, heavy))
+        self.masters_x = self.x + (button[0] + button[1]) // 2
+        self.number_x = self.x + (number[0] + number[1]) // 2
+
     def quit(self):
         """Stops the editor without giving it a chance to do anything."""
         if self.editor is not None:
@@ -306,9 +354,10 @@ class Session:
         self.settle()
 
     def slide(self, fraction, steps=8):
-        """Moves the pointer along the slider's row, to a fraction of the
-        window's width. The ends of the row are beyond the ends of the track."""
-        target = self.x + round(fraction * (self.width - 1))
+        """Moves the pointer along the slider's row, to a fraction of the way
+        along the track: 0 is the middle of the knob at the light end, and 1
+        at the heavy end. Fractions outside those are off the track's ends."""
+        target = self.x + round(self.track_left + fraction * (self.track_right - self.track_left))
         start = target if self.slider_x is None else self.slider_x
         for i in range(1, steps + 1):
             x = round(start + (target - start) * i / steps)
@@ -316,10 +365,36 @@ class Session:
             time.sleep(0.02)
         # While its knob is held, GtkScale acts on each pointer position only
         # when the next one arrives. A one-pixel nudge makes it catch up.
-        nudge = target + 1 if target < self.x + self.width - 1 else target - 1
+        nudge = target + 1
         self.xdotool("mousemove", str(nudge), str(self.slider_y))
         self.slider_x = nudge
         self.settle()
+
+    def along(self, x):
+        """How far along the track a window x is, as slide() counts it."""
+        return (x - self.track_left) / (self.track_right - self.track_left)
+
+    def rest(self):
+        """Rests the pointer at the start of the slider's row, off everything."""
+        self.slider_x = self.x + 2
+        self.xdotool("mousemove", str(self.slider_x), str(self.slider_y))
+        self.settle()
+
+    def toggle_masters(self):
+        """Clicks the Masters button at the end of the slider's row."""
+        self.xdotool("mousemove", str(self.masters_x), str(self.slider_y))
+        self.xdotool("click", "1")
+        self.rest()
+
+    def type_weight(self, text, then="Return"):
+        """Clicks the weight's number, types, and presses a key if one is
+        given."""
+        self.xdotool("mousemove", str(self.number_x), str(self.slider_y))
+        self.xdotool("click", "1")
+        self.xdotool("type", "--delay", "20", text)
+        if then:
+            self.xdotool("key", then)
+        self.rest()
 
     def drag(self, start, end, release=True, steps=8):
         self.move(*start)
@@ -388,6 +463,26 @@ class Shot:
                     ink[cell if 0 <= cell < PREVIEW_LENGTH else PREVIEW_LENGTH] += 1
         return ink
 
+    def crossings(self, gy, gx_from, gx_to, ground):
+        """Screen x of every pixel along a row, between two positions given in
+        glyph units, that is not the colour of the ground there: where lines
+        cross the row."""
+        s = self.session
+        left, y = s.screen(gx_from, gy)
+        right, _ = s.screen(gx_to, gy)
+        return [
+            x for x in range(left, right + 1) if any(abs(a - b) > 6 for a, b in zip(self.pixel(x, y), ground))
+        ]
+
+    def readout(self):
+        """Every pixel of the weight's number, beside the slider."""
+        s = self.session
+        left = s.x + s.readout_left
+        return [
+            bytes(self.pixels[(s.y + row) * self.stride + left * self.channels :][: (s.readout_right - s.readout_left) * self.channels])
+            for row in range(s.readout_top, s.height)
+        ]
+
     def notice(self):
         """How many pixels wide the notice at the top of the canvas is, or 0
         when there is none."""
@@ -406,13 +501,18 @@ class Shot:
         return right - left + 1
 
     def knob(self):
-        """Window x of the middle of the slider's knob: the one long run of
-        white on the slider's row."""
+        """Window x of the middle of the slider's knob."""
+        first, last = self.knob_run()
+        return (first + last) / 2
+
+    def knob_run(self):
+        """Window x of each end of the white of the slider's knob: the one
+        long run of white on the slider's row, before "Heavy"."""
         s = self.session
-        white = [x for x in range(s.width) if min(self.pixel(s.x + x, s.slider_y)) >= 250]
+        white = [x for x in range(s.readout_left) if min(self.pixel(s.x + x, s.slider_y)) >= 250]
         if len(white) < 8 or white[-1] - white[0] > 40:
             raise RuntimeError("could not find the slider's knob")
-        return (white[0] + white[-1]) / 2
+        return white[0], white[-1]
 
 
 failures = []
@@ -621,7 +721,7 @@ def test_delete(s):
 
     # The notice goes with the next click, here one on the slider's knob
     # that leaves the slider where it is.
-    s.slide(after.knob() / (s.width - 1))
+    s.slide(s.along(after.knob()))
     s.xdotool("click", "1")
     s.settle()
     after = s.shot()
@@ -698,19 +798,34 @@ def test_weight(s):
 
     first = s.shot()
     check_weight(first, "light")
-    check_true("the slider starts at the light end", first.knob() < 0.2 * s.width, first.knob())
+    check_true("the slider starts at the light end", s.along(first.knob()) < 0.1, first.knob())
     light_ink = sum(first.preview_ink()[:4])
+    check_true("the weight is shown as a number beside the slider", len(set(first.readout())) > 1)
+
+    # With the Masters button down each master has a ghost outline, where
+    # the blend is not that master. Across the left leg at y=140 the heavy
+    # master's is in the open, left of the leg, until the blend reaches it,
+    # and the light master's is on the fill once the blend is well away.
+    def heavy_ghost(shot):
+        return shot.crossings(140, 8, 15, BACKGROUND)
+
+    def light_ghost(shot):
+        return shot.crossings(140, 19, 30, FILL)
+
+    check_true("light: no ghost shows to begin with", heavy_ghost(first) == [])
 
     # Hold the slider's knob and pull it to either end. The screenshots are
     # taken with the button still down.
-    s.slide(0.1)
+    s.slide(0.0)
     s.xdotool("mousedown", "1")
     s.slide(0.5)
     partway = s.shot()
+    check_true("the number changes as the slider is dragged", partway.readout() != first.readout())
+    check_true("partway: still no ghost", heavy_ghost(partway) == light_ghost(partway) == [])
     check("the counter shrinks as the slider is dragged", partway.at(80, 52), FILL)
     check("partway to heavy it is not yet the heavy counter", partway.at(80, 62), BACKGROUND)
     partway_ink = sum(partway.preview_ink()[:4])
-    s.slide(1.0)
+    s.slide(1.1)
     heavy = s.shot()
     check_weight(heavy, "heavy")
     heavy_ink = heavy.preview_ink()
@@ -720,16 +835,60 @@ def test_weight(s):
     check_true("the preview thickens as the slider is dragged",
                1.1 * light_ink < partway_ink < 0.9 * sum(heavy_ink[:4]),
                "%s between %s and %s" % (partway_ink, light_ink, sum(heavy_ink[:4])))
-    s.slide(0.0)
+    check_true("the number keeps changing to the heavy end",
+               heavy.readout() not in (first.readout(), partway.readout()))
+    s.slide(-0.1)
     again = s.shot()
     check_weight(again, "light again")
     check_true("the preview is back to the light blend", again.preview() == first.preview())
+    check_true("the number is back to the light end's", again.readout() == first.readout())
     s.xdotool("mouseup", "1")
+
+    # The Masters button turns the ghosts on, and the same drag shows them
+    # holding still.
+    s.toggle_masters()
+    shown = s.shot()
+    heavy_master = heavy_ghost(shown)
+    check_true("the Masters button shows the heavy master's ghost outside the glyph", heavy_master != [])
+    check_true("and no outline well left of the apex", shown.crossings(30, 22, 40, BACKGROUND) == [])
+    check_true("the button leaves the weight alone", shown.readout() == first.readout())
+    s.slide(0.0)
+    s.xdotool("mousedown", "1")
+    s.slide(0.5)
+    shown = s.shot()
+    check_true("the heavy master's ghost stays put as the slider is dragged", heavy_ghost(shown) == heavy_master)
+    light_master = light_ghost(shown)
+    check_true("partway, the light master's ghost shows on the fill", light_master != [])
+    s.slide(1.1)
+    check_true("heavy: the light master's ghost is where it was", light_ghost(s.shot()) == light_master)
+    s.slide(-0.1)
+    s.xdotool("mouseup", "1")
+    s.toggle_masters()
+    check_true("the button hides the ghosts again", heavy_ghost(s.shot()) == [])
+
+    # Shift is the slider's own: held as the knob is picked up, it makes the
+    # drag a finer one, and shows no ghosts.
+    s.xdotool("keydown", "shift")
+    s.slide(0.0)
+    s.xdotool("mousedown", "1")
+    s.slide(0.5)
+    fine = s.shot()
+    check_true("with Shift held the same drag moves the slider less far",
+               first.knob() + 10 < fine.knob() < partway.knob() - 50,
+               "%s, between %s and %s" % (fine.knob(), first.knob(), partway.knob()))
+    check_true("and shows no ghost", heavy_ghost(fine) == [])
+    s.slide(-0.1)
+    s.xdotool("mouseup", "1")
+    s.xdotool("keyup", "shift")
+    s.key("Home")
+    check_true("the slider is back at the light end", s.shot().readout() == first.readout())
 
     # At the heavy end, pull the heavy master's top-left corner out to the left.
     spread_heavy = (45, 30)
     s.key("End")
-    check("heavy: left of the apex is empty", s.shot().at(*spread_heavy), BACKGROUND)
+    at_end = s.shot()
+    check("heavy: left of the apex is empty", at_end.at(*spread_heavy), BACKGROUND)
+    check_true("the End key shows the heavy end's number", at_end.readout() == heavy.readout())
     s.drag((62.3, 18), (32.3, 18))
     check("heavy: the corner drags", s.shot().at(*spread_heavy), FILL)
     s.key("Home")
@@ -737,6 +896,17 @@ def test_weight(s):
     check_weight(after, "light")
     check("an edit at the heavy end leaves the light master alone", after.at(55, 30), BACKGROUND)
     check_not("light: its corner handle is where it was", after.at(67, 18), BACKGROUND)
+    check_true("the Home key shows the light end's number", after.readout() == first.readout())
+    check_true("light: the edit does not show with the button up", after.crossings(30, 22, 40, BACKGROUND) == [])
+
+    # With the button down the heavy master's ghost shows the edit. Clicking
+    # the button leaves the keyboard with the slider.
+    s.toggle_masters()
+    check_true("light: the heavy master's ghost shows the edit made at the heavy end",
+               s.shot().crossings(30, 22, 40, BACKGROUND) != [])
+    s.key("Right")
+    check_true("one step of an arrow key changes the number", s.shot().readout() != first.readout())
+    s.toggle_masters()
     s.slide(0.5)
     s.xdotool("click", "1")
     s.settle()
@@ -771,6 +941,91 @@ def test_weight(s):
     check("light: counter still open", after.at(*counter), BACKGROUND)
 
 
+def test_number(s):
+    apex = (67, 18)        # the light master's top-left corner
+    parked = (150, 30)     # empty canvas
+
+    first = s.shot()
+    s.type_weight("0.35")
+    typed = s.shot()
+    check_true("typing a weight over the number and pressing Enter moves the slider there",
+               0.33 < s.along(typed.knob()) < 0.37, s.along(typed.knob()))
+    check_true("and the blend with it", typed.canvas() != first.canvas() and typed.preview() != first.preview())
+    check_true("which is a change to save", s.title().startswith("• "), s.title())
+    s.xdotool("key", "ctrl+s")
+    s.focus_dialog()
+    s.answer_dialog("Return")
+    saved = os.path.join(s.tmp, "glyph-A.glyph")
+    check_true("the weight is exactly the one typed", saved_weight(saved) == 0.35, saved_weight(saved))
+
+    # Closing the window and opening the saved glyph brings the typed weight
+    # back: the number, the slider and the outline.
+    s.request_close()
+    check_true("the saved glyph closes without asking", s.exited() == 0)
+    s.open(saved)
+    s.rest()
+    reopened = s.shot()
+    check_true("reopening shows the number that was typed", reopened.readout() == typed.readout())
+    check_true("with the slider where it was", abs(reopened.knob() - typed.knob()) <= 1,
+               "%s, was %s" % (reopened.knob(), typed.knob()))
+    check_true("and exactly the same outline", reopened.canvas() == typed.canvas())
+    check_true("and preview string", reopened.preview() == typed.preview())
+    check_true("and nothing to save", s.title() == "glyph-A.glyph — glyph editor", s.title())
+
+    # Enter hands the keyboard back to the slider.
+    s.key("Home")
+    check_true("after Enter the keys are the slider's again", s.shot().readout() == first.readout())
+
+    # A number typed and not entered is given up: by Escape, and by a click
+    # on the canvas.
+    s.type_weight("0.35")
+    s.type_weight("0.9", then="Escape")
+    escaped = s.shot()
+    check_true("Escape leaves the weight alone", escaped.canvas() == typed.canvas())
+    check_true("and puts the number back", escaped.readout() == typed.readout())
+    s.type_weight("0.9", then=None)
+    s.click(*parked)
+    s.rest()
+    clicked = s.shot()
+    check_true("a click on the canvas leaves the weight alone", clicked.canvas() == typed.canvas())
+    check_true("and puts the number back", clicked.readout() == typed.readout())
+
+    # While the number is being typed, Backspace is for its digits, not for
+    # the selected corner.
+    s.click(*apex)
+    s.type_weight("0.99", then=None)
+    s.key("BackSpace")
+    s.key("BackSpace")
+    s.xdotool("type", "5")
+    s.key("Return")
+    s.click(*parked)
+    s.rest()
+    half = s.shot()
+    check_true("Backspace corrects the number being typed", 0.48 < s.along(half.knob()) < 0.52,
+               s.along(half.knob()))
+    check_not("and leaves the selected corner alone", half.at(*apex), BACKGROUND)
+    s.xdotool("key", "ctrl+s")
+    s.settle()
+    check_true("the corrected weight is the one entered", saved_weight(saved) == 0.5, saved_weight(saved))
+
+    # Text that is not a number is refused, and can be given up.
+    s.bells.count()
+    s.type_weight("heavy")
+    check_true("text that is not a number rings the bell", s.bells.count() == 1)
+    s.key("Escape")
+    refused = s.shot()
+    check_true("and leaves the weight alone", refused.canvas() == half.canvas() and refused.readout() == half.readout())
+
+    # A weight past an end goes to that end.
+    s.type_weight("7")
+    s.xdotool("key", "ctrl+s")
+    s.settle()
+    check_true("a weight past the heavy end goes to the heavy end", saved_weight(saved) == 1.0, saved_weight(saved))
+    past = s.shot().readout()
+    s.key("End")
+    check_true("and the number says so", s.shot().readout() == past)
+
+
 def saved_weight(path):
     with open(path) as saved:
         for line in saved:
@@ -798,9 +1053,10 @@ def test_save(s):
 
     check_true("a glyph started from an SVG has no file yet",
                s.title() == "Untitled, from glyph-A.svg — glyph editor", s.title())
+    light_readout = s.shot().readout()
 
     # Change both masters and their points, away from either end of the slider.
-    s.slide(0.1)
+    s.slide(0.0)
     s.xdotool("mousedown", "1")
     s.slide(0.6)
     s.xdotool("mouseup", "1")
@@ -836,18 +1092,20 @@ def test_save(s):
     check_true("and the preview string", after.preview() == before.preview())
     check_true("reopening restores the slider position", abs(after.knob() - before.knob()) <= 1,
                "%s, was %s" % (after.knob(), before.knob()))
-    check_true("the restored slider is where it was put", 0.5 * s.width < after.knob() < 0.75 * s.width,
+    check_true("the restored slider is where it was put", 0.5 < s.along(after.knob()) < 0.75,
                after.knob())
+    check_true("reopening restores the number beside the slider",
+               after.readout() == before.readout() != light_readout)
     check_true("a reopened glyph has nothing to save", s.title() == "glyph-A.glyph — glyph editor", s.title())
 
     # The preview strip of a reopened glyph still follows the slider. The
     # knob is held from where it was restored, out to each end.
     reopened_ink = sum(after.preview_ink()[:4])
-    s.slide(after.knob() / (s.width - 1))
+    s.slide(s.along(after.knob()))
     s.xdotool("mousedown", "1")
-    s.slide(1.0)
+    s.slide(1.1)
     dragged_heavy = s.shot()
-    s.slide(0.0)
+    s.slide(-0.1)
     dragged_light = s.shot()
     s.xdotool("mouseup", "1")
     heavy_ink = sum(dragged_heavy.preview_ink()[:4])
@@ -887,7 +1145,7 @@ def test_save(s):
     reopen()
     after = s.shot()
     check_true("unsaved changes are not kept", after.canvas() == heavy.canvas())
-    check_true("the slider is where it was last saved", after.knob() > 0.8 * s.width, after.knob())
+    check_true("the slider is where it was last saved", s.along(after.knob()) > 0.9, after.knob())
 
     # Closing with unsaved changes asks first. Escape keeps the window.
     s.key("Home")
@@ -907,7 +1165,7 @@ def test_save(s):
     reopen()
     after = s.shot()
     check_true("what was saved on the way out comes back", after.canvas() == light.canvas())
-    check_true("with the slider at the light end", after.knob() < 0.2 * s.width, after.knob())
+    check_true("with the slider at the light end", s.along(after.knob()) < 0.1, after.knob())
 
     # Closing without saving leaves the file as it was.
     s.key("End")
@@ -935,7 +1193,7 @@ def main():
     if not os.path.exists(EDITOR):
         sys.exit("build/glyph-editor is missing; run `make` first")
     fixtures = sorted(os.listdir(FIXTURES))
-    scenarios = (test_drag, test_insert, test_delete, test_weight, test_save)
+    scenarios = (test_drag, test_insert, test_delete, test_weight, test_number, test_save)
     # Naming scenarios on the command line runs just those.
     for scenario in [s for s in scenarios if s.__name__ in sys.argv[1:]] or scenarios:
         print("# %s" % scenario.__name__, flush=True)

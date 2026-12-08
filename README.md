@@ -15,9 +15,11 @@ Each corner of the outline and the counter has a square handle:
 - Click a handle to select it, then press Delete or Backspace to remove it. A corner stays when deleting it would leave its contour enclosing nothing on screen: the contour is down to three corners, or the corner is the only one off a line through the rest. Only the blend on screen is checked, so a deletion made at one end of the slider can leave that contour flat in the other master. When a corner stays, the bell rings and a line at the top of the canvas says why, until the next click.
 - Escape abandons the drag in progress.
 
-The slider under the canvas sets the weight, blending between a light master at one end and a heavy master at the other, and the glyph redraws as it moves. With the slider focused, the arrow keys, Home and End move it too.
+The slider under the canvas sets the weight, blending between a light master at one end and a heavy master at the other, and the glyph redraws as it moves. With the slider focused, the arrow keys, Home and End move it too. Holding Shift while dragging the knob moves it more slowly, for fine adjustment. The number after the slider is the weight, from 0.00 at the light master to 1.00 at the heavy one, and it follows the slider as it is dragged. To go straight to a weight, click the number, type one over it, such as 0.35, and press Enter; a weight beyond either end goes to that end. Escape, or a click on the canvas or the slider, gives up what was typed.
 
 Between the canvas and the slider, a preview strip sets a short string in the current blend: the glyph four times, AAAA for the A, each as wide as the SVG's view box. It redraws with every change to the slider or a corner.
+
+The Masters button at the end of the slider's row turns on thin grey outlines of the two masters on the canvas: the light one usually inside the fill and the heavy one outside it. They stay put as the slider moves and follow the edits that change their master. At an end of the slider the glyph is that master, so only the other one's outline shows. The button starts off each time the editor opens.
 
 Opening an SVG starts a new glyph: its outline is the light master, and the slider starts there. The heavy master is derived from it by moving its edges outwards by 30% of the average stroke thickness, keeping its height.
 

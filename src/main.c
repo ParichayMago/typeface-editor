@@ -28,6 +28,8 @@ typedef struct {
     GtkWidget *window;
     GtkWidget *area;
     GtkWidget *preview;
+    GtkWidget *slider;        /* sets the weight */
+    GtkWidget *weight_value;  /* the weight as a number that can be typed over */
 
     char *document_path;      /* the file Ctrl+S writes, or NULL until one is chosen */
     char *source_path;        /* the SVG an unsaved document was started from */
@@ -36,6 +38,7 @@ typedef struct {
 
     gboolean pointer_inside;
     double pointer_x, pointer_y;
+    gboolean show_masters;    /* the Masters button is down: draw the masters' ghosts */
 
     gsize selected;           /* the point Delete removes */
     const char *notice;       /* why Delete was refused, shown until the next click */
@@ -324,11 +327,26 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
 
     trace_outline(cr, g, v);
     cairo_set_source_rgb(cr, 0.118, 0.129, 0.149);
-    cairo_fill_preserve(cr);
+    cairo_fill(cr);
 
-    /* The outline keeps edges visible where the fill collapses or cancels out. */
+    /* When asked for, ghosts of the two masters, in a grey that shows on the
+     * fill as well as off it: under the fill the lighter master would be
+     * hidden. At an end of the slider the blend is that master, which needs
+     * no ghost. */
     cairo_set_line_width(cr, 1.0);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_source_rgb(cr, 0.58, 0.60, 0.64);
+    if (ed->show_masters && ed->blend->weight > 0) {
+        trace_outline(cr, ed->blend->light, v);
+        cairo_stroke(cr);
+    }
+    if (ed->show_masters && ed->blend->weight < 1) {
+        trace_outline(cr, ed->blend->heavy, v);
+        cairo_stroke(cr);
+    }
+
+    /* The outline keeps edges visible where the fill collapses or cancels out. */
+    trace_outline(cr, g, v);
     cairo_set_source_rgb(cr, 0.145, 0.388, 0.922);
     cairo_stroke(cr);
 
@@ -383,6 +401,10 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
 {
     Editor *ed = data;
     set_notice(ed, NULL);
+    /* The canvas takes no keyboard focus, so a press on it has to end any
+     * typing in the weight's number itself, for Delete to be about corners. */
+    if (gtk_widget_is_focus(ed->weight_value))
+        gtk_widget_grab_focus(ed->slider);
     if (event->type != GDK_BUTTON_PRESS || event->button != GDK_BUTTON_PRIMARY)
         return FALSE;
     set_pointer(ed, event->x, event->y);
@@ -472,6 +494,9 @@ static gboolean on_leave(GtkWidget *widget, GdkEventCrossing *event, gpointer da
 static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer data)
 {
     Editor *ed = data;
+    /* Keys typed into the weight's number are its own. */
+    if (gtk_widget_is_focus(ed->weight_value))
+        return FALSE;
 
     switch (event->keyval) {
     case GDK_KEY_Escape:
@@ -519,6 +544,13 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer dat
     }
 }
 
+static void update_weight_value(Editor *ed)
+{
+    char text[16];
+    g_snprintf(text, sizeof text, "%.2f", ed->blend->weight);
+    gtk_entry_set_text(GTK_ENTRY(ed->weight_value), text);
+}
+
 static void on_weight_changed(GtkRange *range, gpointer data)
 {
     Editor *ed = data;
@@ -527,6 +559,7 @@ static void on_weight_changed(GtkRange *range, gpointer data)
     /* The notice is about the blend that was on screen. */
     set_notice(ed, NULL);
     blend_set_weight(ed->blend, gtk_range_get_value(range));
+    update_weight_value(ed);
     set_modified(ed, TRUE);
     refresh_hover(ed);
 }
@@ -536,6 +569,69 @@ static gboolean on_weight_press(GtkWidget *widget, GdkEventButton *event, gpoint
 {
     set_notice(data, NULL);
     return FALSE;
+}
+
+/* The first click on the weight's number selects it all, so that typing
+ * replaces it. */
+static gboolean on_weight_value_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    set_notice(data, NULL);
+    if (gtk_widget_is_focus(widget) || event->type != GDK_BUTTON_PRESS ||
+        event->button != GDK_BUTTON_PRIMARY)
+        return FALSE;
+    gtk_widget_grab_focus(widget);
+    gtk_editable_select_region(GTK_EDITABLE(widget), 0, -1);
+    return TRUE;
+}
+
+/* Enter sends the slider, and with it the blend, to the weight typed, and
+ * hands the keyboard back to the slider. A weight beyond either end goes to
+ * that end. Text that is not a number is refused and left to be corrected. */
+static void on_weight_value_activate(GtkEntry *entry, gpointer data)
+{
+    Editor *ed = data;
+    const char *text = gtk_entry_get_text(entry);
+    char *end;
+    double weight = g_strtod(text, &end);
+    gboolean is_number = end != text && isfinite(weight);
+    while (g_ascii_isspace(*end))
+        end++;
+    if (!is_number || *end != '\0') {
+        gtk_widget_error_bell(GTK_WIDGET(entry));
+        gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
+        return;
+    }
+    gtk_range_set_value(GTK_RANGE(ed->slider), weight);
+    update_weight_value(ed);
+    gtk_widget_grab_focus(ed->slider);
+}
+
+/* Escape gives up what was typed. */
+static gboolean on_weight_value_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Editor *ed = data;
+    if (event->keyval != GDK_KEY_Escape)
+        return FALSE;
+    update_weight_value(ed);
+    gtk_widget_grab_focus(ed->slider);
+    return TRUE;
+}
+
+/* When the keyboard goes elsewhere in the window the number is the weight
+ * again, whatever was typed. It keeps the typing while it is only the window
+ * that has lost the keyboard. */
+static gboolean on_weight_value_focus_out(GtkWidget *widget, GdkEventFocus *event, gpointer data)
+{
+    if (!gtk_widget_is_focus(widget))
+        update_weight_value(data);
+    return FALSE;
+}
+
+static void on_masters_toggled(GtkToggleButton *button, gpointer data)
+{
+    Editor *ed = data;
+    ed->show_masters = gtk_toggle_button_get_active(button);
+    gtk_widget_queue_draw(ed->area);
 }
 
 static gboolean on_save_shortcut(GtkAccelGroup *group, GObject *window, guint keyval,
@@ -690,7 +786,7 @@ int main(int argc, char **argv)
     gtk_widget_set_size_request(ed.preview, -1, PREVIEW_HEIGHT);
     g_signal_connect(ed.preview, "draw", G_CALLBACK(on_draw_preview), &ed);
 
-    GtkWidget *weight = gtk_scale_new(
+    GtkWidget *weight = ed.slider = gtk_scale_new(
         GTK_ORIENTATION_HORIZONTAL,
         gtk_adjustment_new(ed.blend->weight, 0.0, 1.0, 0.01, 0.1, 0.0));
     gtk_scale_set_draw_value(GTK_SCALE(weight), FALSE);
@@ -699,11 +795,39 @@ int main(int argc, char **argv)
     g_signal_connect(weight, "value-changed", G_CALLBACK(on_weight_changed), &ed);
     g_signal_connect(weight, "button-press-event", G_CALLBACK(on_weight_press), &ed);
 
+    /* Just wide enough for a weight, with digits of one width, so the
+     * number stays put as it changes. */
+    ed.weight_value = gtk_entry_new();
+    GtkEntry *value = GTK_ENTRY(ed.weight_value);
+    gtk_entry_set_width_chars(value, 5);
+    gtk_entry_set_max_width_chars(value, 5);
+    gtk_entry_set_alignment(value, 0.5);
+    gtk_entry_set_input_purpose(value, GTK_INPUT_PURPOSE_NUMBER);
+    PangoAttrList *figures = pango_attr_list_new();
+    pango_attr_list_insert(figures, pango_attr_font_features_new("tnum=1"));
+    gtk_entry_set_attributes(value, figures);
+    pango_attr_list_unref(figures);
+    gtk_widget_set_tooltip_text(ed.weight_value, "Weight: type one from 0 to 1 and press Enter");
+    atk_object_set_name(gtk_widget_get_accessible(ed.weight_value), "Weight");
+    g_signal_connect(value, "button-press-event", G_CALLBACK(on_weight_value_press), &ed);
+    g_signal_connect(value, "activate", G_CALLBACK(on_weight_value_activate), &ed);
+    g_signal_connect(value, "key-press-event", G_CALLBACK(on_weight_value_key), &ed);
+    g_signal_connect(value, "focus-out-event", G_CALLBACK(on_weight_value_focus_out), &ed);
+    update_weight_value(&ed);
+
+    /* A click leaves the keyboard with the slider, for its arrow keys. */
+    GtkWidget *masters = gtk_toggle_button_new_with_label("Masters");
+    gtk_widget_set_focus_on_click(masters, FALSE);
+    gtk_widget_set_tooltip_text(masters, "Show the outlines of the light and heavy masters");
+    g_signal_connect(masters, "toggled", G_CALLBACK(on_masters_toggled), &ed);
+
     GtkWidget *weight_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     g_object_set(weight_row, "margin", 10, "margin-start", 16, "margin-end", 16, NULL);
     gtk_box_pack_start(GTK_BOX(weight_row), gtk_label_new("Light"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(weight_row), weight, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(weight_row), gtk_label_new("Heavy"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(weight_row), ed.weight_value, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(weight_row), masters, FALSE, FALSE, 0);
 
     GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_pack_start(GTK_BOX(layout), ed.area, TRUE, TRUE, 0);
