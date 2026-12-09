@@ -103,7 +103,11 @@ static gboolean edge_direction(const Glyph *g, gsize contour, gsize i,
  * Every edge moves away from the fill by a fraction of the mean stroke
  * thickness, then the result is squeezed back to the outline's height, so
  * that the masters differ in stroke weight and width but stand on the same
- * lines. */
+ * lines.
+ *
+ * A curve is taken for the three lines through its control points, here and
+ * in what this is worked out from: a curve whose control points move out
+ * with those lines moves out with them, near enough to start a master from. */
 static void weight_delta(const Glyph *g, GlyphPoint *delta)
 {
     double x0 = G_MAXDOUBLE, x1 = -G_MAXDOUBLE, y0 = G_MAXDOUBLE, y1 = -G_MAXDOUBLE;
@@ -345,9 +349,11 @@ Blend *blend_parse(const char *text, GError **error)
         gboolean matched = l->n_points == h->n_points && l->n_contours == h->n_contours;
         for (gsize c = 0; matched && c < l->n_contours; c++)
             matched = l->contour_starts[c] == h->contour_starts[c];
+        for (gsize i = 0; matched && i < l->n_points; i++)
+            matched = l->control[i] == h->control[i];
         if (!matched) {
             g_set_error_literal(error, GLYPH_ERROR, 0,
-                                "the light and heavy masters do not have the same contours and points");
+                                "the light and heavy masters do not have the same contours, points and curves");
             ok = FALSE;
         }
     }
@@ -395,25 +401,104 @@ void blend_move_point(Blend *blend, gsize index, GlyphPoint target)
     double dx = target.x - blend->instance->points[index].x;
     double dy = target.y - blend->instance->points[index].y;
 
-    blend->light->points[index].x += dx * (1 - t) / norm;
-    blend->light->points[index].y += dy * (1 - t) / norm;
-    blend->heavy->points[index].x += dx * t / norm;
-    blend->heavy->points[index].y += dy * t / norm;
-    blend->instance->points[index] = target;
+    /* A corner takes the control points beside it along, by as much. */
+    gsize moved[3] = {index};
+    gsize n_moved = 1;
+    if (!blend->instance->control[index])
+        n_moved += glyph_corner_controls(blend->instance, index, &moved[1]);
+
+    GlyphPoint from = blend->instance->points[index];
+    for (gsize k = 0; k < n_moved; k++) {
+        gsize i = moved[k];
+        blend->light->points[i].x += dx * (1 - t) / norm;
+        blend->light->points[i].y += dy * (1 - t) / norm;
+        blend->heavy->points[i].x += dx * t / norm;
+        blend->heavy->points[i].y += dy * t / norm;
+        /* As far from the target as it was from the point, so that a
+         * control point dropped on its corner is on it still. */
+        blend->instance->points[i].x = target.x + (blend->instance->points[i].x - from.x);
+        blend->instance->points[i].y = target.y + (blend->instance->points[i].y - from.y);
+    }
 }
 
-void blend_restore_point(Blend *blend, gsize index, GlyphPoint light, GlyphPoint heavy)
+void blend_restore_masters(Blend *blend, Glyph *light, Glyph *heavy)
 {
-    blend->light->points[index] = light;
-    blend->heavy->points[index] = heavy;
+    glyph_free(blend->light);
+    glyph_free(blend->heavy);
+    glyph_free(blend->instance);
+    blend->light = light;
+    blend->heavy = heavy;
+    blend->instance = glyph_copy(light);
     update_instance(blend);
 }
 
 gsize blend_insert_point(Blend *blend, gsize edge, double t)
 {
-    glyph_insert_point(blend->light, edge, glyph_edge_point(blend->light, edge, t));
-    glyph_insert_point(blend->heavy, edge, glyph_edge_point(blend->heavy, edge, t));
-    return glyph_insert_point(blend->instance, edge, glyph_edge_point(blend->instance, edge, t));
+    glyph_insert_point(blend->light, edge, t);
+    glyph_insert_point(blend->heavy, edge, t);
+    return glyph_insert_point(blend->instance, edge, t);
+}
+
+void blend_make_curve(Blend *blend, gsize edge)
+{
+    glyph_make_curve(blend->light, edge);
+    glyph_make_curve(blend->heavy, edge);
+    glyph_make_curve(blend->instance, edge);
+}
+
+GlyphNeed blend_need_for_curve(const Blend *blend, gsize edge)
+{
+    return glyph_need_for_curve(blend->instance, edge);
+}
+
+gboolean blend_make_straight(Blend *blend, gsize edge)
+{
+    if (blend_need_for_curve(blend, edge) != GLYPH_NEED_NONE)
+        return FALSE;
+    glyph_make_straight(blend->light, edge);
+    glyph_make_straight(blend->heavy, edge);
+    glyph_make_straight(blend->instance, edge);
+    return TRUE;
+}
+
+GlyphNeed blend_need_for_controls(const Blend *blend, gsize corner)
+{
+    return glyph_need_for_controls(blend->instance, corner);
+}
+
+/* Whether an edge is a curve with both control points dropped in both
+ * masters: a straight edge with two points too many. */
+static gboolean curve_is_bare(const Blend *blend, gsize edge)
+{
+    const Glyph *masters[] = {blend->light, blend->heavy};
+    for (gsize m = 0; m < G_N_ELEMENTS(masters); m++) {
+        if (!glyph_edge_is_curve(masters[m], edge) ||
+            !glyph_control_is_dropped(masters[m], edge + 1) ||
+            !glyph_control_is_dropped(masters[m], edge + 2))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+gboolean blend_make_plain(Blend *blend, gsize corner)
+{
+    if (blend_need_for_controls(blend, corner) != GLYPH_NEED_NONE)
+        return FALSE;
+    glyph_make_plain(blend->light, corner);
+    glyph_make_plain(blend->heavy, corner);
+    glyph_make_plain(blend->instance, corner);
+
+    /* A curve that this leaves bare is made the straight edge it looks
+     * like, where its contour can spare the points. The edge that leaves
+     * the corner goes first. The one that reaches it starts further on only
+     * when it closes the contour, and then moves down with the points that
+     * go from the first. */
+    gsize leaving = corner, reaching = glyph_edge_before(blend->instance, corner);
+    if (curve_is_bare(blend, leaving) && blend_make_straight(blend, leaving) && reaching > leaving)
+        reaching -= 2;
+    if (reaching != leaving && curve_is_bare(blend, reaching))
+        blend_make_straight(blend, reaching);
+    return TRUE;
 }
 
 GlyphNeed blend_need_for_point(const Blend *blend, gsize index)
@@ -427,13 +512,10 @@ gboolean blend_delete_point(Blend *blend, gsize index)
      * same corners. */
     if (blend_need_for_point(blend, index) != GLYPH_NEED_NONE)
         return FALSE;
-    blend_remove_point(blend, index);
-    return TRUE;
-}
-
-void blend_remove_point(Blend *blend, gsize index)
-{
     glyph_remove_point(blend->light, index);
     glyph_remove_point(blend->heavy, index);
     glyph_remove_point(blend->instance, index);
+    /* Each master joins up its own curves, and the instance is their blend. */
+    update_instance(blend);
+    return TRUE;
 }

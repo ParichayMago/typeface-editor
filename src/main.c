@@ -13,7 +13,7 @@
 #define PREVIEW_HEIGHT 160 /* height of the preview strip, in pixels */
 #define PREVIEW_MARGIN 10.0 /* space kept around the preview string, in pixels */
 #define MARGIN 48.0        /* space kept around the glyph's viewBox, in pixels */
-#define HANDLE_HALF 4.5    /* half the side of a corner handle */
+#define HANDLE_HALF 4.5    /* half the side of a corner handle, and the radius of a curve's */
 #define HIT_RADIUS 11.0    /* how close the pointer must be to pick a handle */
 #define EDGE_RADIUS 6.0    /* how close the pointer must be to pick an edge */
 #define DRAG_THRESHOLD 3.0 /* pointer travel before a press becomes a drag */
@@ -55,8 +55,8 @@ typedef struct {
     gboolean drag_moved;      /* the pointer has travelled past DRAG_THRESHOLD */
     gboolean drag_inserted;   /* the held point was created by this press */
     gboolean drag_from_modified; /* the document already had unsaved changes */
-    GlyphPoint drag_origin_light; /* where the held point was picked up, */
-    GlyphPoint drag_origin_heavy; /* in each master */
+    Glyph *press_light;       /* each master as the latest press on a point or */
+    Glyph *press_heavy;       /* an edge found it, or NULL once Escape has put them back */
     double press_x, press_y;
     double grab_dx, grab_dy;  /* pointer minus handle centre at pick-up, in pixels */
 } Editor;
@@ -178,9 +178,24 @@ static const char *refusal_reason(GlyphNeed need)
 {
     switch (need) {
     case GLYPH_NEED_CORNERS:
-        return "Not deleted: a contour needs at least three corners.";
+        return "Not deleted: the contour would be left with fewer than three points.";
     case GLYPH_NEED_AREA:
         return "Not deleted: without this corner the contour would be flat.";
+    case GLYPH_NEED_CURVE:
+        return "Not deleted: a curve needs both of its handles. Ctrl+click the curve to make it straight.";
+    default:
+        return NULL;
+    }
+}
+
+/* Why a curve was left a curve. */
+static const char *straightening_refusal_reason(GlyphNeed need)
+{
+    switch (need) {
+    case GLYPH_NEED_CORNERS:
+        return "Not made straight: the contour would be left with fewer than three points.";
+    case GLYPH_NEED_AREA:
+        return "Not made straight: without this curve the contour would be flat.";
     default:
         return NULL;
     }
@@ -216,6 +231,43 @@ static gboolean edge_at(const Editor *ed, double px, double py, gsize *edge, dou
     View v = editor_view(ed);
     return glyph_nearest_edge(ed->blend->instance, (px - v.off_x) / v.scale,
                               (py - v.off_y) / v.scale, EDGE_RADIUS / v.scale, edge, t);
+}
+
+/* With Ctrl held, a press on an edge is about the edge and not a new corner
+ * on it, and one on a corner about its handles: see toggle_curve and
+ * make_plain. */
+static gboolean control_is_down(GtkWidget *widget)
+{
+    GdkKeymap *keymap = gdk_keymap_get_for_display(gtk_widget_get_display(widget));
+    return (gdk_keymap_get_modifier_state(keymap) & GDK_CONTROL_MASK) != 0;
+}
+
+/* Makes a straight edge a curve, to be bent by its handles, and a curve a
+ * straight edge again. A curve stays when its contour would enclose nothing
+ * on screen without it, as a corner does. */
+static void toggle_curve(Editor *ed, gsize edge)
+{
+    if (!glyph_edge_is_curve(ed->blend->instance, edge)) {
+        blend_make_curve(ed->blend, edge);
+    } else if (!blend_make_straight(ed->blend, edge)) {
+        gtk_widget_error_bell(ed->area);
+        set_notice(ed, straightening_refusal_reason(blend_need_for_curve(ed->blend, edge)));
+        return;
+    }
+    set_modified(ed, TRUE);
+}
+
+/* Drops the handles of a corner that curves end at, which leaves a plain
+ * corner. They stay when the corner's contour would enclose nothing on
+ * screen without them. */
+static void make_plain(Editor *ed, gsize corner)
+{
+    if (!blend_make_plain(ed->blend, corner)) {
+        gtk_widget_error_bell(ed->area);
+        set_notice(ed, "Not made a plain corner: without its handles the contour would be flat.");
+        return;
+    }
+    set_modified(ed, TRUE);
 }
 
 static void update_cursor(Editor *ed)
@@ -256,13 +308,19 @@ static void refresh_hover(Editor *ed)
     queue_redraw(ed);
 }
 
-static void draw_handle(cairo_t *cr, View v, GlyphPoint point, double half, gboolean filled,
-                        double alpha)
+/* Corners have square handles, and a curve's control points round ones. */
+static void draw_handle(cairo_t *cr, View v, GlyphPoint point, gboolean round, double half,
+                        gboolean filled, double alpha)
 {
     double x = floor(point.x * v.scale + v.off_x) + 0.5;
     double y = floor(point.y * v.scale + v.off_y) + 0.5;
 
-    cairo_rectangle(cr, x - half, y - half, 2 * half, 2 * half);
+    if (round) {
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, x, y, half, 0, 2 * G_PI);
+    } else {
+        cairo_rectangle(cr, x - half, y - half, 2 * half, 2 * half);
+    }
     if (filled)
         cairo_set_source_rgba(cr, 0.145, 0.388, 0.922, alpha);
     else
@@ -311,10 +369,19 @@ static void trace_outline(cairo_t *cr, const Glyph *g, View v)
         for (gsize i = g->contour_starts[c]; i < end; i++) {
             double x = g->points[i].x * v.scale + v.off_x;
             double y = g->points[i].y * v.scale + v.off_y;
-            if (i == g->contour_starts[c])
+            if (i == g->contour_starts[c]) {
                 cairo_move_to(cr, x, y);
-            else
+            } else if (!g->control[i]) {
                 cairo_line_to(cr, x, y);
+            } else {
+                /* A curve: this control point, the next, and the corner
+                 * after them, which for the closing edge is the first. */
+                GlyphPoint second = g->points[i + 1];
+                GlyphPoint to = g->points[i + 2 < end ? i + 2 : g->contour_starts[c]];
+                cairo_curve_to(cr, x, y, second.x * v.scale + v.off_x, second.y * v.scale + v.off_y,
+                               to.x * v.scale + v.off_x, to.y * v.scale + v.off_y);
+                i += 2;
+            }
         }
         cairo_close_path(cr);
     }
@@ -355,13 +422,31 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     cairo_set_source_rgb(cr, 0.145, 0.388, 0.922);
     cairo_stroke(cr);
 
-    /* A faint handle previews the point a press on this edge would insert. */
-    if (ed->hover_edge)
-        draw_handle(cr, v, glyph_edge_point(g, ed->edge, ed->edge_t), HANDLE_HALF, FALSE, 0.75);
+    /* A line ties each control point to the corner it goes with. One that
+     * has been dropped on its corner is not shown. */
+    for (gsize i = 0; i < g->n_points; i++) {
+        if (!g->control[i] || glyph_control_is_dropped(g, i))
+            continue;
+        GlyphPoint corner = g->points[glyph_control_corner(g, i)];
+        cairo_move_to(cr, corner.x * v.scale + v.off_x, corner.y * v.scale + v.off_y);
+        cairo_line_to(cr, g->points[i].x * v.scale + v.off_x, g->points[i].y * v.scale + v.off_y);
+    }
+    cairo_stroke(cr);
+
+    /* A faint handle previews the point a press on this edge would insert,
+     * or with Ctrl held the two handles it would give a straight edge. */
+    if (ed->hover_edge && !control_is_down(widget)) {
+        draw_handle(cr, v, glyph_edge_point(g, ed->edge, ed->edge_t), FALSE, HANDLE_HALF, FALSE, 0.75);
+    } else if (ed->hover_edge && !glyph_edge_is_curve(g, ed->edge)) {
+        draw_handle(cr, v, glyph_edge_point(g, ed->edge, 1.0 / 3), TRUE, HANDLE_HALF, FALSE, 0.75);
+        draw_handle(cr, v, glyph_edge_point(g, ed->edge, 2.0 / 3), TRUE, HANDLE_HALF, FALSE, 0.75);
+    }
 
     for (gsize i = 0; i < g->n_points; i++) {
+        if (g->control[i] && glyph_control_is_dropped(g, i))
+            continue;
         gboolean prominent = i == ed->drag || i == ed->hover;
-        draw_handle(cr, v, g->points[i], prominent ? HANDLE_HALF + 1.5 : HANDLE_HALF,
+        draw_handle(cr, v, g->points[i], g->control[i], prominent ? HANDLE_HALF + 1.5 : HANDLE_HALF,
                     i == ed->selected, 1.0);
     }
 
@@ -455,16 +540,32 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
         return FALSE;
     set_pointer(ed, event->x, event->y);
 
-    gboolean inserted = FALSE;
+    gsize edge;
+    double t;
     gsize index = handle_at(ed, event->x, event->y);
-    if (index == NO_POINT) {
-        gsize edge;
-        double t;
-        if (edge_at(ed, event->x, event->y, &edge, &t)) {
-            index = blend_insert_point(ed->blend, edge, t);
-            inserted = TRUE;
-        }
+    const Glyph *g = ed->blend->instance;
+    gboolean has_handles = index != NO_POINT && !g->control[index] && !glyph_corner_is_plain(g, index);
+    if ((event->state & GDK_CONTROL_MASK) && (index == NO_POINT || has_handles)) {
+        /* These change which points there are, so none stays selected. */
+        ed->selected = NO_POINT;
+        if (has_handles)
+            make_plain(ed, index);
+        else if (edge_at(ed, event->x, event->y, &edge, &t))
+            toggle_curve(ed, edge);
+        refresh_hover(ed);
+        return TRUE;
     }
+    gboolean inserted = index == NO_POINT && edge_at(ed, event->x, event->y, &edge, &t);
+    if (index != NO_POINT || inserted) {
+        /* What Escape goes back to: the masters before this press changes
+         * anything in them. */
+        glyph_free(ed->press_light);
+        glyph_free(ed->press_heavy);
+        ed->press_light = glyph_copy(ed->blend->light);
+        ed->press_heavy = glyph_copy(ed->blend->heavy);
+    }
+    if (inserted)
+        index = blend_insert_point(ed->blend, edge, t);
 
     ed->selected = index;
     if (index != NO_POINT) {
@@ -476,8 +577,6 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
         ed->drag = index;
         ed->drag_moved = FALSE;
         ed->drag_inserted = inserted;
-        ed->drag_origin_light = ed->blend->light->points[index];
-        ed->drag_origin_heavy = ed->blend->heavy->points[index];
         ed->press_x = event->x;
         ed->press_y = event->y;
         /* Keeping the pick-up offset stops the point jumping to the pointer. */
@@ -537,6 +636,16 @@ static gboolean on_leave(GtkWidget *widget, GdkEventCrossing *event, gpointer da
     return FALSE;
 }
 
+/* Ctrl going down or up changes what a press on the edge under the pointer
+ * would do, and so what the canvas shows there. */
+static gboolean on_control_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Editor *ed = data;
+    if (event->keyval == GDK_KEY_Control_L || event->keyval == GDK_KEY_Control_R)
+        gtk_widget_queue_draw(ed->area);
+    return FALSE;
+}
+
 static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer data)
 {
     Editor *ed = data;
@@ -547,15 +656,14 @@ static gboolean on_key_press(GtkWidget *widget, GdkEventKey *event, gpointer dat
     switch (event->keyval) {
     case GDK_KEY_Escape:
         /* Abandons the press in progress: a held point goes back where it
-         * was picked up, and one the press inserted is taken out again. */
+         * was picked up, with whatever it took along, and one the press
+         * inserted is taken out again. */
         if (ed->drag == NO_POINT)
             return FALSE;
-        if (ed->drag_inserted) {
-            blend_remove_point(ed->blend, ed->drag);
+        blend_restore_masters(ed->blend, ed->press_light, ed->press_heavy);
+        ed->press_light = ed->press_heavy = NULL;
+        if (ed->drag_inserted)
             ed->selected = NO_POINT;
-        } else {
-            blend_restore_point(ed->blend, ed->drag, ed->drag_origin_light, ed->drag_origin_heavy);
-        }
         ed->drag = NO_POINT;
         /* Everything the press changed has been undone. */
         set_modified(ed, ed->drag_from_modified);
@@ -887,6 +995,8 @@ int main(int argc, char **argv)
     update_title(&ed);
     g_signal_connect(window, "delete-event", G_CALLBACK(on_delete_event), &ed);
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(window, "key-press-event", G_CALLBACK(on_control_key), &ed);
+    g_signal_connect(window, "key-release-event", G_CALLBACK(on_control_key), &ed);
     g_signal_connect(window, "key-press-event", G_CALLBACK(on_key_press), &ed);
 
     GtkAccelGroup *shortcuts = gtk_accel_group_new();
@@ -991,6 +1101,8 @@ int main(int argc, char **argv)
     gtk_main();
 
     blend_free(ed.blend);
+    glyph_free(ed.press_light);
+    glyph_free(ed.press_heavy);
     g_free(ed.document_path);
     g_free(ed.source_path);
     g_free(ed.preview_word);

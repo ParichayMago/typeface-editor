@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Drives the real editor window under Xvfb: drags, inserts and deletes corner
-points, moves the weight slider and reopens the editor with xdotool, and
-checks the screenshots to see the filled glyph follow.
+points, makes the apex a curve and bends it by its handles, moves the weight
+slider and reopens the editor with xdotool, and checks the screenshots to see
+the filled glyph follow.
 
 Each scenario works on its own copy of the fixture in a temporary folder, and
 saves there."""
@@ -367,6 +368,13 @@ class Session:
     def click(self, gx, gy):
         self.move(gx, gy)
         self.xdotool("click", "1")
+        self.settle()
+
+    def ctrl_click(self, gx, gy):
+        self.move(gx, gy)
+        self.xdotool("keydown", "ctrl")
+        self.xdotool("click", "1")
+        self.xdotool("keyup", "ctrl")
         self.settle()
 
     def key(self, name):
@@ -831,6 +839,384 @@ def test_delete(s):
     check("heavy: the shape is still filled", heavy.at(*stem), FILL)
 
 
+def handle_is_round(shot, gx, gy):
+    """Whether the handle on a level edge at a position is round and not
+    square: seen from above the edge, its top is narrower than the rest."""
+    x, y = shot.session.screen(gx, gy)
+    drawn = [
+        (column, row)
+        for row in range(y - 9, y - 1)
+        for column in range(x - 9, x + 10)
+        if any(abs(a - b) > 6 for a, b in zip(shot.pixel(column, row), BACKGROUND))
+    ]
+    if not drawn:
+        return False
+    top = min(row for _, row in drawn)
+    along_top = [column for column, row in drawn if row == top]
+    columns = [column for column, _ in drawn]
+    return max(along_top) - min(along_top) + 1 < 0.7 * (max(columns) - min(columns) + 1)
+
+
+def test_curve(s):
+    parked = (5, 5)        # a corner of the canvas, away from every handle and edge
+    left, right = (67, 18), (92, 18)  # the apex's corners
+    on_apex = (79.5, 18)   # halfway along the edge between them
+    # Where a curve made of that edge has its handles: a third of the way in
+    # from each end.
+    first, second = (67 + 25 / 3, 18), (92 - 25 / 3, 18)
+    under_first = (first[0], 18.6)  # in the glyph, and within a handle at first
+    saved = os.path.join(s.tmp, "glyph-A.glyph")
+
+    def park():
+        s.move(*parked)
+        s.settle()
+
+    def stalk(shot):
+        """Where a line crosses the row y=10 left of the apex."""
+        return shot.crossings(10, 62, 69.3, BACKGROUND)
+
+    # The apex starts out as the SVG has it: a straight edge between two
+    # corners, with no handles of its own.
+    park()
+    before = s.shot()
+    ink = before.preview_ink()
+    check_true("the apex's corners have square handles", not handle_is_round(before, *left)
+               and not handle_is_round(before, *right))
+    check("and there is no handle between them", before.at(*under_first), FILL)
+    check_true("the glyph has nothing to save", not s.title().startswith("\u2022 "), s.title())
+
+    # Hovering the edge previews the corner a press would insert. With Ctrl
+    # held it previews the two handles a press would give the edge instead.
+    s.move(*on_apex)
+    s.settle()
+    check("hovering the edge previews no curve handles", s.shot().at(*under_first), FILL)
+    s.xdotool("keydown", "ctrl")
+    s.settle()
+    check_not("with Ctrl held it previews them", s.shot().at(*under_first), FILL)
+    s.xdotool("keyup", "ctrl")
+    s.settle()
+    check("and not once Ctrl is let go", s.shot().at(*under_first), FILL)
+
+    # Ctrl+click makes the edge a curve: the same line, with two round
+    # handles on it. Ctrl+click on the curve makes it a straight edge again.
+    s.ctrl_click(*on_apex)
+    park()
+    curve = s.shot()
+    check_true("Ctrl+click on the apex gives it a round handle a third of the way along",
+               handle_is_round(curve, *first))
+    check_true("and another two thirds of the way along", handle_is_round(curve, *second))
+    check_true("its corners' handles are still square", not handle_is_round(curve, *left)
+               and not handle_is_round(curve, *right))
+    check("the apex is still straight", curve.at(79.5, 10), BACKGROUND)
+    check_true("with nothing beside it", stalk(curve) == [])
+    check_true("and every A in the preview is as it was", curve.preview() == before.preview())
+    check_true("making an edge a curve is a change to save", s.title().startswith("\u2022 "), s.title())
+    s.ctrl_click(*on_apex)
+    park()
+    check_true("Ctrl+click on the curve makes it the straight edge it was", s.shot().canvas() == before.canvas())
+    s.ctrl_click(*on_apex)
+    park()
+    check_true("and Ctrl+click again a curve", s.shot().canvas() == curve.canvas())
+
+    # Pulling the handles up bends it: the curve leaves each corner towards
+    # that corner's handle, and rises three quarters of the way to them.
+    s.drag(first, (70, 2))
+    s.drag(second, (89, 2))
+    park()
+    pulled = s.shot()
+    check("pulling the handles up rounds the apex", pulled.at(79.5, 10), FILL)
+    check("the curve stops short of its handles", pulled.at(79.5, 3), BACKGROUND)
+    check_not("each handle is where it was dropped", pulled.at(70, 2), BACKGROUND)
+    check("and the last one dropped is selected", pulled.at(89, 2), ACCENT)
+    check_true("a line ties a handle to its corner", stalk(pulled) != [])
+    check("the rest of the glyph is untouched", pulled.at(*stem), FILL)
+    check("the counter stays open", pulled.at(*counter), BACKGROUND)
+    rounder = pulled.preview_ink()
+    check_true("every A in the preview has the rounded apex", all(rounder[i] > ink[i] for i in range(4)),
+               "%s, was %s" % (rounder, ink))
+
+    # The fill follows a handle while it is held, and Escape puts it back.
+    in_curve = (72, 10.5)  # under the curve, until its left handle is pulled down
+    s.click(70, 2)
+    park()
+    selected = s.shot()
+    check("a click selects a handle without moving it", selected.at(70, 2), ACCENT)
+    check("under the curve is filled", selected.at(*in_curve), FILL)
+    s.drag((70, 2), (60, 16), release=False)
+    check("the curve follows a handle while it is being dragged", s.shot().at(*in_curve), BACKGROUND)
+    s.key("Escape")
+    s.xdotool("mouseup", "1")
+    park()
+    check_true("Escape puts the handle back", s.shot().canvas() == selected.canvas())
+
+    # A corner takes its handle along, so the curve leaves it the same way,
+    # and Escape puts both back.
+    s.drag(left, (57, 18), release=False)
+    during = s.shot()
+    check_not("a dragged corner takes its handle along", during.at(60, 2), BACKGROUND)
+    check("the handle is no longer where it was", during.at(70, 2), BACKGROUND)
+    s.key("Escape")
+    s.xdotool("mouseup", "1")
+    s.click(70, 2)
+    park()
+    check_true("Escape puts the corner and its handle back", s.shot().canvas() == selected.canvas())
+    s.drag(left, (57, 18))
+    s.click(*parked)
+    moved = s.shot()
+    check_not("the handle stays with the corner it was dropped with", moved.at(60, 2), BACKGROUND)
+    check("and not where it was", moved.at(70, 2), BACKGROUND)
+
+    # The curve is an edge like any other: a press on it adds a corner. The
+    # curve now runs from (57, 18) to (92, 18) and is at (74.5, 6) halfway.
+    on_curve = (74.5, 6)
+    in_handle = (74.5, 6.9)  # inside the curve, and within a handle centred on it
+    check("no handle on the curve to begin with", moved.at(*in_handle), FILL)
+    check("nor beside it", moved.at(66.5, 6), BACKGROUND)
+    s.move(*on_curve)
+    s.settle()
+    check_not("hovering the curve previews the new corner", s.shot().at(*in_handle), FILL)
+
+    # Press and keep going, then Escape: the corner is taken out again.
+    s.drag(on_curve, (74.5, -4), release=False)
+    check("a corner is being pulled out of the curve", s.shot().at(74.5, 2), FILL)
+    s.key("Escape")
+    s.xdotool("mouseup", "1")
+    park()
+    check_true("Escape takes it out again, and leaves the curve as it was", s.shot().canvas() == moved.canvas())
+
+    # A click adds the corner without changing the shape. The curve is two
+    # curves now, and the corner has a handle for each.
+    s.click(*on_curve)
+    added = s.shot()
+    check("clicking the curve inserts a selected corner on it", added.at(*in_handle), ACCENT)
+    check("the curve keeps its shape below the corner", added.at(74.5, 10), FILL)
+    check("and above it", added.at(74.5, 2), BACKGROUND)
+    check_not("the corner has a handle on one side", added.at(66.5, 6), BACKGROUND)
+    check_not("and on the other", added.at(82.5, 6), BACKGROUND)
+    s.key("Delete")
+    park()
+    check_true("deleting that corner leaves the one curve as it was", s.shot().canvas() == moved.canvas())
+
+    # A handle is not there to delete: its curve needs both.
+    s.bells.count()
+    s.click(89, 2)
+    s.key("Delete")
+    park()
+    after = s.shot()
+    rung = s.bells.count()
+    check_true("deleting a curve's handle rings the bell", rung == 1, "it rang %d times" % rung)
+    check_true("a notice says why it was not deleted", after.notice() > 100, after.notice())
+    check("the handle stays, and stays selected", after.at(89, 2), ACCENT)
+    check("and the curve with it", after.at(74.5, 10), FILL)
+    s.click(*parked)
+    check_true("a click on the canvas clears the notice", s.shot().notice() == 0)
+
+    # A curve that is all that keeps its contour open stays a curve. The
+    # counter's lower edge, made a curve and bent up into the counter,
+    # encloses something with the line back along it once the counter's
+    # apex has been deleted.
+    in_lens = (80, 97)  # between the bent edge and where it was
+    s.ctrl_click(80, 99)
+    s.drag((61 + 38 / 3, 99), (61 + 38 / 3, 85))
+    s.click(80, 45)
+    s.key("Delete")
+    park()
+    lens = s.shot()
+    check("a curve and the line between its ends are contour enough", lens.at(*in_lens), BACKGROUND)
+    check("the rest of the counter has gone with its apex", lens.at(*counter), FILL)
+    check_true("which rang no bell", s.bells.count() == 0)
+    s.ctrl_click(80, 93.75)
+    park()
+    after = s.shot()
+    rung = s.bells.count()
+    check_true("making that curve straight rings the bell", rung == 1, "it rang %d times" % rung)
+    check_true("and a notice says why it stays a curve", after.notice() > 100, after.notice())
+    check("the curve stays", after.at(*in_lens), BACKGROUND)
+    # Nor can the corner whose handle bends it be made plain.
+    s.ctrl_click(61, 99)
+    park()
+    after = s.shot()
+    rung = s.bells.count()
+    check_true("dropping the handle that keeps a contour open rings the bell", rung == 1, "it rang %d times" % rung)
+    check_true("and a notice says why it stays", after.notice() > 100, after.notice())
+    check("the handle stays", after.at(*in_lens), BACKGROUND)
+    s.click(*parked)
+
+    # All of this was at the light end. The heavy master has the apex's
+    # curve too, still straight, with its handles a third of the way in from
+    # that master's corners at about (62.3, 18) and (96.6, 18). Halfway
+    # between the masters the apex is half as round.
+    s.key("End")
+    park()
+    heavy = s.shot()
+    check("heavy: the apex is still straight", heavy.at(77, 10), BACKGROUND)
+    check_true("heavy: with its handles on it",
+               handle_is_round(heavy, 62.3 + 34.3 / 3, 18) and handle_is_round(heavy, 96.6 - 34.3 / 3, 18))
+    s.type_weight("0.5")
+    park()
+    half = s.shot()
+    check("halfway, the apex is half as round", half.at(77, 15), FILL)
+    check("halfway, it does not reach as high", half.at(77, 9), BACKGROUND)
+
+    # Ctrl+click on a corner that has curve handles drops them, which leaves
+    # a plain corner. Back at the light end, a corner added to the apex's
+    # curve has two: its curves then come to a point at it, and keep the
+    # handles at their other ends, at (58.5, 10) and (90.5, 10).
+    in_left_curve = (63, 12.3)  # under the curve left of the corner, above the line to it
+    s.key("Home")
+    s.click(*on_curve)
+
+    # The corner's two handles are in line through it, at (66.5, 6) and
+    # (82.5, 6), but each moves by itself: dragging one leaves the other,
+    # and the curve on the other's side of the corner, where they were.
+    def right_of_corner(shot):
+        """The canvas from just right of the added corner's handle."""
+        skip = (s.screen(77, 0)[0] - s.x) * shot.channels
+        return [row[skip:] for row in shot.canvas()]
+
+    park()
+    smooth = s.shot()
+    s.drag((66.5, 6), (62, 1))
+    park()
+    one = s.shot()
+    check_not("one of a corner's handles goes where it is dragged", one.at(62, 1), BACKGROUND)
+    check("and the curve on its side follows, over where the handle was", one.at(66.5, 6), FILL)
+    check_not("the corner's other handle stays where it was", one.at(82.5, 6), BACKGROUND)
+    check_true("with everything on its side of the corner",
+               right_of_corner(one) == right_of_corner(smooth))
+
+    # Dragged well past the outline, that handle takes its curve up with it
+    # and the corner kinks: the outline comes down into the corner from the
+    # handle's side, and still leaves it level on the other.
+    left_of_corner = (71, 4.6)   # above the level of the corner, on the dragged handle's side
+    right_of_it = (78, 4.6)      # and on the other handle's side
+    check("the outline is level through the corner to begin with", smooth.at(*left_of_corner), BACKGROUND)
+    check("on both sides", smooth.at(*right_of_it), BACKGROUND)
+    s.drag((62, 1), (55, -10))
+    park()
+    kinked = s.shot()
+    check_not("the handle is well outside the glyph", kinked.at(55, -10), BACKGROUND)
+    check("which kinks the corner: the outline rises steeply from it on that side",
+          kinked.at(*left_of_corner), FILL)
+    check("and still leaves it level on the other", kinked.at(*right_of_it), BACKGROUND)
+    check_not("where the corner's other handle has not moved", kinked.at(82.5, 6), BACKGROUND)
+    check_true("nor anything else on its side of the corner",
+               right_of_corner(kinked) == right_of_corner(smooth))
+    s.bells.count()
+    s.ctrl_click(*on_curve)
+    park()
+    plain = s.shot()
+    check("Ctrl+click on a corner drops the handle on one side of it", plain.at(66.5, 6), BACKGROUND)
+    check("and the one on the other", plain.at(82.5, 6), BACKGROUND)
+    check("the corner is still there, and not selected", plain.at(*in_handle), PAPER)
+    check_not("the curve before it keeps the handle at its other end", plain.at(58.5, 10), BACKGROUND)
+    check_not("and so does the curve after it", plain.at(90.5, 10), BACKGROUND)
+    check("the curve before it is still a curve", plain.at(*in_left_curve), FILL)
+    check_true("which rang no bell", s.bells.count() == 0)
+
+    # With the handle at its other end dropped too, a curve is a straight
+    # edge again.
+    s.ctrl_click(*right)
+    s.ctrl_click(57, 18)
+    park()
+    edited = s.shot()
+    check("the apex's right corner drops its handle", edited.at(90.5, 10), BACKGROUND)
+    check("and its left corner", edited.at(58.5, 10), BACKGROUND)
+    check("which leaves straight edges up to the added corner", edited.at(*in_left_curve), BACKGROUND)
+    check("under them the apex is still filled", edited.at(74.5, 10), FILL)
+
+    # Curves are saved with the glyph, in both masters, and come back. The
+    # counter's is the one left: the apex's edges have no handles at all.
+    s.xdotool("key", "ctrl+s")
+    s.focus_dialog()
+    s.answer_dialog("Return")
+    with open(saved) as document:
+        masters = [line for line in document if line.startswith(("light=", "heavy="))]
+    check_true("the saved masters both have the one curve",
+               len(masters) == 2 and all(line.count(" C") == 1 for line in masters), masters)
+    s.request_close()
+    check_true("the saved glyph closes without asking", s.exited() == 0)
+    s.open(saved)
+    park()
+    check_true("opening it again brings the glyph back exactly", s.shot().canvas() == edited.canvas())
+
+
+def test_curve_round_trip(s):
+    parked = (5, 5)        # a corner of the canvas, away from every handle and edge
+    on_apex = (79.5, 18)   # halfway along the edge between the apex's corners
+    # Where a curve made of that edge has its handles: a third of the way in
+    # from each end.
+    first, second = (67 + 25 / 3, 18), (92 - 25 / 3, 18)
+    saved = os.path.join(s.tmp, "glyph-A.glyph")
+
+    def park():
+        s.move(*parked)
+        s.settle()
+
+    def masters():
+        return saved_master(saved, "light"), saved_master(saved, "heavy")
+
+    # Make the apex a curve, and nothing else: its handles stay where the
+    # editor put them. The heavy master has them too, further apart.
+    s.ctrl_click(*on_apex)
+    park()
+    light = s.shot()
+    check_true("the apex has its two handles", handle_is_round(light, *first) and handle_is_round(light, *second))
+    s.key("End")
+    park()
+    heavy = s.shot()
+    s.key("Home")
+
+    # Save the glyph, close the window, and open what was saved.
+    s.xdotool("key", "ctrl+s")
+    check_true("the first save asks for a file", s.focus_dialog() == "Save Glyph")
+    s.answer_dialog("Return")
+    written = masters()
+    check_true("the saved light master has both handles, a third of the way in from each corner",
+               len(written[0]) == 13
+               and all(abs(a - b) < 1e-9 for a, b in zip(written[0][2] + written[0][3], first + second)),
+               written[0][1:5])
+    check_true("and the saved heavy master has both, in the same order along its own edge",
+               len(written[1]) == 13
+               and written[1][1][0] < written[1][2][0] < written[1][3][0] < written[1][4][0]
+               and all(abs(point[1] - 18) < 1e-9 for point in written[1][1:5]),
+               written[1][1:5])
+    s.request_close()
+    check_true("the saved glyph closes without asking", s.exited() == 0)
+    s.open(saved)
+    park()
+
+    # Both handles are where they were, at each end of the slider.
+    reopened = s.shot()
+    check_true("reopened, the first handle is where it was", handle_is_round(reopened, *first))
+    check_true("and so is the second", handle_is_round(reopened, *second))
+    check_true("with the rest of the glyph", reopened.canvas() == light.canvas())
+    check_true("and nothing to save", s.title() == "glyph-A.glyph \u2014 glyph editor", s.title())
+    s.key("End")
+    park()
+    check_true("heavy: both handles are where they were", s.shot().canvas() == heavy.canvas())
+    s.key("Home")
+
+    # They are handles still: each drags by itself, and the other stays.
+    s.drag(first, (70, 2))
+    park()
+    pulled = s.shot()
+    check_not("reopened, the first handle goes where it is dragged", pulled.at(70, 2), BACKGROUND)
+    check("and the second stays where it was", pulled.at(*second), PAPER)
+    check("which bends the apex", pulled.at(72, 14), FILL)
+
+    # Saving what was opened writes both masters as they were read, apart
+    # from the handle that was dragged, which is in the light master alone.
+    s.xdotool("key", "ctrl+s")
+    s.settle()
+    again = masters()
+    check_true("saved again, the dragged handle is where it was dropped",
+               abs(again[0][2][0] - 70) < 1 and abs(again[0][2][1] - 2) < 1, list(again[0][2]))
+    check_true("and every other point of both masters is where it was, to the last digit",
+               again[0][:2] + again[0][3:] == written[0][:2] + written[0][3:] and again[1] == written[1],
+               list(again))
+
+
 def test_weight(s):
     # Across the left leg at y=140 the edges are at about x=21.5 and 45.8 in
     # the light master, which is the fixture, and 12.5 and 51.3 in the heavy.
@@ -1103,13 +1489,15 @@ def saved_preview(path):
 
 
 def path_points(data):
-    """The corners of path data made only of M, L and Z, as (x, y) pairs."""
-    numbers = [float(word.lstrip("ML")) for word in data.split() if word != "Z"]
+    """The points of path data made only of M, L, C and Z, as (x, y) pairs:
+    its corners, and after a corner that a curve leaves, the curve's two
+    control points."""
+    numbers = [float(word.lstrip("MLC")) for word in data.split() if word != "Z"]
     return list(zip(numbers[::2], numbers[1::2]))
 
 
 def saved_master(path, name):
-    """The corners of one master in a saved glyph."""
+    """The points of one master in a saved glyph."""
     with open(path) as saved:
         for line in saved:
             if line.startswith(name + "="):
@@ -1598,8 +1986,8 @@ def main():
     if not os.path.exists(EDITOR):
         sys.exit("build/glyph-editor is missing; run `make` first")
     fixtures = sorted(os.listdir(FIXTURES))
-    scenarios = (test_drag, test_insert, test_delete, test_weight, test_number, test_save, test_heavy_only,
-                 test_end_weights, test_preview_text)
+    scenarios = (test_drag, test_insert, test_delete, test_curve, test_curve_round_trip, test_weight,
+                 test_number, test_save, test_heavy_only, test_end_weights, test_preview_text)
     # Naming scenarios on the command line runs just those.
     for scenario in [s for s in scenarios if s.__name__ in sys.argv[1:]] or scenarios:
         print("# %s" % scenario.__name__, flush=True)
