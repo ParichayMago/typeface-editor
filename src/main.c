@@ -1,15 +1,15 @@
+#include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <math.h>
 #include <string.h>
 
 #include "blend.h"
 #include "glyph.h"
+#include "line.h"
 
 #define DEFAULT_GLYPH "fixtures/glyph-A.svg"
 #define CANVAS_WIDTH 720   /* initial size; the canvas follows the window */
 #define CANVAS_HEIGHT 720
-#define PREVIEW_UNTYPED "AAAA" /* what the preview sets until a word is typed: the glyph four times */
-#define PREVIEW_SPACE (1.0 / 3) /* a space in the preview's text, as a share of the glyph's width */
 #define PREVIEW_HEIGHT 160 /* height of the preview strip, in pixels */
 #define PREVIEW_MARGIN 10.0 /* space kept around the preview string, in pixels */
 #define MARGIN 48.0        /* space kept around the glyph's viewBox, in pixels */
@@ -22,6 +22,7 @@
 #define NOTICE_PAD_Y 6.0
 #define NOTICE_RADIUS 6.0  /* of the notice's corners */
 #define DOCUMENT_SUFFIX ".glyph"
+#define EXPORT_SUFFIX ".svg"
 #define NO_POINT ((gsize)-1)
 
 typedef struct {
@@ -37,6 +38,7 @@ typedef struct {
 
     char *document_path;      /* the file Ctrl+S writes, or NULL until one is chosen */
     char *source_path;        /* the SVG an unsaved document was started from */
+    char *export_path;        /* the last export, or NULL before the first: the next starts in its folder */
     gboolean modified;        /* there are changes Ctrl+S has not written */
     gboolean asking_to_close;
 
@@ -171,6 +173,203 @@ static void set_notice(Editor *ed, const char *text)
         ed->notice = text;
         gtk_widget_queue_draw(ed->area);
     }
+}
+
+/* Whether two paths lead to one file that is there. */
+static gboolean same_file(const char *a, const char *b)
+{
+    GStatBuf stat_a, stat_b;
+    return a != NULL && b != NULL && g_stat(a, &stat_a) == 0 && g_stat(b, &stat_b) == 0 &&
+           stat_a.st_dev == stat_b.st_dev && stat_a.st_ino == stat_b.st_ino;
+}
+
+/* Whether a file is named as an export is: with .svg on the end. */
+static gboolean has_export_suffix(const char *path)
+{
+    gsize length = strlen(path), suffix = strlen(EXPORT_SUFFIX);
+    return length > suffix && g_ascii_strcasecmp(path + length - suffix, EXPORT_SUFFIX) == 0;
+}
+
+/* An export goes anywhere but onto the glyph's own files. Written over the
+ * saved glyph it would take the masters with it, while the title went on
+ * naming that file as saved; and the SVG a glyph was started from is never
+ * written to. The chooser stays up for another name. */
+static GtkFileChooserConfirmation on_export_confirm_overwrite(GtkFileChooser *chooser, gpointer data)
+{
+    Editor *ed = data;
+    char *path = gtk_file_chooser_get_filename(chooser);
+    /* A name still without its ending is not the file the export would
+     * write: that one is asked about once the ending is on. */
+    if (path != NULL && !has_export_suffix(path)) {
+        g_free(path);
+        return GTK_FILE_CHOOSER_CONFIRMATION_ACCEPT_FILENAME;
+    }
+    gboolean is_document = same_file(path, ed->document_path);
+    gboolean is_source = !is_document && same_file(path, ed->source_path);
+    if (!is_document && !is_source) {
+        g_free(path);
+        return GTK_FILE_CHOOSER_CONFIRMATION_CONFIRM;
+    }
+
+    char *name = g_path_get_basename(path);
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(chooser), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+        is_document ? "“%s” is the saved glyph" : "“%s” is the SVG this glyph was started from", name);
+    gtk_message_dialog_format_secondary_text(
+        GTK_MESSAGE_DIALOG(dialog), "%s",
+        is_document ? "An export there would replace both masters. Choose another name for the export."
+                    : "The editor does not write to it. Choose another name for the export.");
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    g_free(name);
+    g_free(path);
+    return GTK_FILE_CHOOSER_CONFIRMATION_SELECT_AGAIN;
+}
+
+/* A name given back to the export's chooser with its ending on, waiting to
+ * be accepted there. */
+typedef struct {
+    GtkDialog *dialog;
+    guint source; /* 0 once it has been */
+} CompletedName;
+
+static gboolean on_export_name_completed(gpointer data)
+{
+    CompletedName *completed = data;
+    completed->source = 0;
+    gtk_dialog_response(completed->dialog, GTK_RESPONSE_ACCEPT);
+    return G_SOURCE_REMOVE;
+}
+
+/* The chooser keeps its Export button off while it has no name, and takes a
+ * moment after one has been typed into a box that was emptied to turn it
+ * on. Enter pressed within that moment would do nothing. This turns the
+ * button on as Enter goes down; the chooser still declines a name that is
+ * empty. */
+static gboolean on_export_chooser_key(GtkWidget *dialog, GdkEventKey *event, gpointer data)
+{
+    if (event->keyval == GDK_KEY_Return || event->keyval == GDK_KEY_KP_Enter ||
+        event->keyval == GDK_KEY_ISO_Enter)
+        gtk_dialog_set_response_sensitive(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT, TRUE);
+    return FALSE;
+}
+
+/* Asks where an export should go, offering a name made of the glyph's and
+ * the weight on screen, in the folder the last export went to or, before
+ * there has been one, beside the glyph. Another name can be typed over it,
+ * and one typed without .svg on the end has it added. NULL means the user
+ * backed out. */
+static char *choose_export_path(Editor *ed)
+{
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Export SVG", GTK_WINDOW(ed->window), GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Export", GTK_RESPONSE_ACCEPT, NULL);
+    GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+    gtk_file_chooser_set_do_overwrite_confirmation(chooser, TRUE);
+    g_signal_connect(chooser, "confirm-overwrite", G_CALLBACK(on_export_confirm_overwrite), ed);
+    g_signal_connect(dialog, "key-press-event", G_CALLBACK(on_export_chooser_key), NULL);
+
+    const char *glyph_path = ed->document_path != NULL ? ed->document_path : ed->source_path;
+    char *folder = g_path_get_dirname(ed->export_path != NULL ? ed->export_path : glyph_path);
+    char *glyph_name = g_path_get_basename(glyph_path);
+    gsize stem = strlen(glyph_name);
+    const char *suffixes[] = {DOCUMENT_SUFFIX, EXPORT_SUFFIX};
+    for (gsize k = 0; k < G_N_ELEMENTS(suffixes); k++) {
+        gsize length = strlen(suffixes[k]);
+        if (stem > length && g_ascii_strcasecmp(glyph_name + stem - length, suffixes[k]) == 0) {
+            stem -= length;
+            break;
+        }
+    }
+    /* A glyph started from an export has that export's weight on the end
+     * of its name, which makes way for the weight on screen. */
+    const char *end = glyph_name + stem;
+    if (stem > 5 && end[-5] == '-' && end[-3] == '.' &&
+        ((end[-4] == '0' && g_ascii_isdigit(end[-2]) && g_ascii_isdigit(end[-1])) ||
+         strncmp(end - 4, "1.00", 4) == 0))
+        stem -= 5;
+    /* The weight as the number beside the slider shows it, whatever the
+     * locale would make of the decimal point. */
+    char weight[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_formatd(weight, sizeof weight, "%.2f", ed->blend->weight);
+    char *name = g_strdup_printf("%.*s-%s" EXPORT_SUFFIX, (int)stem, glyph_name, weight);
+    gtk_file_chooser_set_current_folder(chooser, folder);
+    gtk_file_chooser_set_current_name(chooser, name);
+    g_free(name);
+    g_free(glyph_name);
+    g_free(folder);
+
+    char *path = NULL;
+    CompletedName completed = {GTK_DIALOG(dialog), 0};
+    while (path == NULL && gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char *typed = gtk_file_chooser_get_filename(chooser);
+        if (typed != NULL && has_export_suffix(typed)) {
+            path = typed;
+        } else if (typed != NULL) {
+            char *whole = g_strconcat(typed, EXPORT_SUFFIX, NULL);
+            if (!g_file_test(whole, G_FILE_TEST_EXISTS)) {
+                path = whole;
+            } else {
+                /* There is a file of that name already. The name goes back
+                 * to the chooser with its ending on, to be accepted as if
+                 * it had been typed whole and asked about like any other.
+                 * A name typed with a folder takes the chooser there, where
+                 * it waits to be accepted by hand. */
+                char *folder = g_path_get_dirname(whole);
+                char *name = g_path_get_basename(whole);
+                char *shown = gtk_file_chooser_get_current_folder(chooser);
+                gboolean here = g_strcmp0(folder, shown) == 0;
+                if (!here)
+                    gtk_file_chooser_set_current_folder(chooser, folder);
+                gtk_file_chooser_set_current_name(chooser, name);
+                if (here)
+                    completed.source = g_idle_add(on_export_name_completed, &completed);
+                g_free(shown);
+                g_free(name);
+                g_free(folder);
+                g_free(whole);
+            }
+            g_free(typed);
+        }
+    }
+    if (completed.source != 0)
+        g_source_remove(completed.source);
+    gtk_widget_destroy(dialog);
+    return path;
+}
+
+/* Writes the letters in the preview strip, at the weight on screen, to an
+ * SVG that it asks for each time. The glyph is neither changed nor saved by
+ * it. */
+static void export_line(Editor *ed)
+{
+    char *svg = line_svg(ed->blend);
+    if (svg == NULL) {
+        gtk_widget_error_bell(ed->area);
+        set_notice(ed, "Not exported: the preview strip has no letters in it.");
+        return;
+    }
+    char *path = choose_export_path(ed);
+    if (path == NULL) {
+        g_free(svg);
+        return;
+    }
+
+    GError *error = NULL;
+    if (g_file_set_contents(path, svg, -1, &error)) {
+        g_free(ed->export_path);
+        ed->export_path = g_strdup(path);
+    } else {
+        GtkWidget *dialog = gtk_message_dialog_new(
+            GTK_WINDOW(ed->window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+            "The SVG could not be exported");
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", error->message);
+        gtk_dialog_run(GTK_DIALOG(dialog));
+        gtk_widget_destroy(dialog);
+        g_error_free(error);
+    }
+    g_free(path);
+    g_free(svg);
 }
 
 /* Why Delete left a point in place, in a few words. */
@@ -456,32 +655,6 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     return FALSE;
 }
 
-/* Whether the preview sets the glyph for a character of its text. The
- * editor has the one glyph, so it stands for every letter typed: the strip
- * then shows how the glyph spaces along a line with the text's length and
- * word breaks. Marks that only join onto a letter set nothing more. */
-static gboolean preview_sets_glyph(gunichar c)
-{
-    return g_unichar_isgraph(c) && !g_unichar_ismark(c);
-}
-
-/* How far a character of the preview's text moves along the line, in widths
- * of the glyph. */
-static double preview_advance(gunichar c)
-{
-    return preview_sets_glyph(c) ? 1.0 : g_unichar_isspace(c) ? PREVIEW_SPACE : 0.0;
-}
-
-/* Whether text would put anything in the preview strip. */
-static gboolean preview_sets_any(const char *text)
-{
-    for (const char *p = text; *p != '\0'; p = g_utf8_next_char(p)) {
-        if (preview_sets_glyph(g_utf8_get_char(p)))
-            return TRUE;
-    }
-    return FALSE;
-}
-
 /* Sets a short string in the blend as it stands, large enough to judge the
  * letterform by: the glyph once for every letter of what has been typed for
  * it. Each glyph takes the width of its view box, so the string shows how
@@ -496,10 +669,10 @@ static gboolean on_draw_preview(GtkWidget *widget, cairo_t *cr, gpointer data)
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
 
-    const char *text = ed->blend->preview != NULL ? ed->blend->preview : PREVIEW_UNTYPED;
+    const char *text = line_text(ed->blend);
     double line = 0; /* in widths of the glyph */
     for (const char *p = text; *p != '\0'; p = g_utf8_next_char(p))
-        line += preview_advance(g_utf8_get_char(p));
+        line += line_advance(g_utf8_get_char(p));
 
     /* As tall as the strip allows, or smaller for a line too long to fit
      * across it at that size, and centred both ways. */
@@ -515,14 +688,14 @@ static gboolean on_draw_preview(GtkWidget *widget, cairo_t *cr, gpointer data)
     cairo_set_source_rgb(cr, 0.118, 0.129, 0.149);
     for (const char *p = text; *p != '\0'; p = g_utf8_next_char(p)) {
         gunichar c = g_utf8_get_char(p);
-        if (preview_sets_glyph(c)) {
+        if (line_sets_glyph(c)) {
             v.off_x = x - g->view_x * v.scale;
             /* Filled one at a time, so that glyphs reaching past their view
              * box overlap their neighbours instead of cancelling them out. */
             trace_outline(cr, g, v);
             cairo_fill(cr);
         }
-        x += preview_advance(c) * advance;
+        x += line_advance(c) * advance;
     }
     return FALSE;
 }
@@ -767,7 +940,7 @@ static void on_preview_text_changed(GtkEditable *editable, gpointer data)
     /* Text that has just grown is a word being typed, and the one to go
      * back to when the box is emptied. Text that has shrunk is on its way
      * to being cleared: it is shown, but it is not a word to keep. */
-    if (length > ed->preview_length && preview_sets_any(text)) {
+    if (length > ed->preview_length && line_sets_any(text)) {
         g_free(ed->preview_word);
         ed->preview_word = g_strdup(text);
     }
@@ -775,7 +948,7 @@ static void on_preview_text_changed(GtkEditable *editable, gpointer data)
 
     /* A box that has been emptied, or holds only spaces, has nothing to
      * set: the last word typed stays up until there is another. */
-    const char *shown = preview_sets_any(text) ? text : ed->preview_word;
+    const char *shown = line_sets_any(text) ? text : ed->preview_word;
     if (g_strcmp0(shown, ed->blend->preview) != 0) {
         blend_set_preview(ed->blend, shown);
         set_modified(ed, TRUE);
@@ -871,6 +1044,27 @@ static gboolean on_save_shortcut(GtkAccelGroup *group, GObject *window, guint ke
     refresh_hover(ed);
     save_document(ed);
     return TRUE;
+}
+
+/* Ctrl+E and the Export button. */
+static void start_export(Editor *ed)
+{
+    ed->drag = NO_POINT;
+    set_notice(ed, NULL);
+    refresh_hover(ed);
+    export_line(ed);
+}
+
+static gboolean on_export_shortcut(GtkAccelGroup *group, GObject *window, guint keyval,
+                                   GdkModifierType modifiers, gpointer data)
+{
+    start_export(data);
+    return TRUE;
+}
+
+static void on_export_clicked(GtkButton *button, gpointer data)
+{
+    start_export(data);
 }
 
 /* Closing with unsaved changes asks first. Returning TRUE keeps the window. */
@@ -1002,6 +1196,8 @@ int main(int argc, char **argv)
     GtkAccelGroup *shortcuts = gtk_accel_group_new();
     gtk_accel_group_connect(shortcuts, GDK_KEY_s, GDK_CONTROL_MASK, 0,
                             g_cclosure_new(G_CALLBACK(on_save_shortcut), &ed, NULL));
+    gtk_accel_group_connect(shortcuts, GDK_KEY_e, GDK_CONTROL_MASK, 0,
+                            g_cclosure_new(G_CALLBACK(on_export_shortcut), &ed, NULL));
     gtk_window_add_accel_group(GTK_WINDOW(window), shortcuts);
 
     ed.area = gtk_drawing_area_new();
@@ -1065,10 +1261,18 @@ int main(int argc, char **argv)
     gtk_widget_set_tooltip_text(masters, "Show the outlines of the light and heavy masters");
     g_signal_connect(masters, "toggled", G_CALLBACK(on_masters_toggled), &ed);
 
+    /* Beside the text whose letters it exports. Like Masters, it leaves the
+     * keyboard where it was. */
+    GtkWidget *export = gtk_button_new_with_label("Export SVG…");
+    gtk_widget_set_focus_on_click(export, FALSE);
+    gtk_widget_set_tooltip_text(export, "Save the letters in the strip, at this weight, as an SVG (Ctrl+E)");
+    g_signal_connect(export, "clicked", G_CALLBACK(on_export_clicked), &ed);
+
     GtkWidget *text_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     g_object_set(text_row, "margin", 10, "margin-start", 16, "margin-end", 16, NULL);
     gtk_box_pack_start(GTK_BOX(text_row), gtk_label_new("Preview"), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(text_row), ed.preview_text, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(text_row), export, FALSE, FALSE, 0);
 
     GtkWidget *weight_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     g_object_set(weight_row, "margin", 10, "margin-start", 16, "margin-end", 16, NULL);
@@ -1105,6 +1309,7 @@ int main(int argc, char **argv)
     glyph_free(ed.press_heavy);
     g_free(ed.document_path);
     g_free(ed.source_path);
+    g_free(ed.export_path);
     g_free(ed.preview_word);
     return 0;
 }

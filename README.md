@@ -49,4 +49,13 @@ Nothing is saved until Ctrl+S. A dot at the start of the window title marks unsa
 
 The saved file is plain text: the view box, the fill rule, the weight from 0 to 1, each master as SVG path data and, once one has been typed, the preview's word. A file saved before the word was kept has none, and opens with the glyph four times. A weight opens exactly as it is written there.
 
-`make test` runs the outline and blend tests and a headless test that drags, inserts and deletes corners, makes the apex a curve and bends it by its handles, moves the slider, watches the preview strip, types a word into it, and saves and reopens a glyph in the real window under Xvfb. The headless test works on copies of the fixture in a temporary folder.
+To take the letters into another program, press Ctrl+E or the Export SVG button at the end of the Preview box's row. It writes the line in the preview strip as an SVG, at the weight on screen: the glyph once for every letter of the word, HELLO as five, or four times while no word has been typed. Each time it asks where, offering a name made of the glyph's and the weight, such as `glyph-A-0.35.svg`, beside the glyph the first time and after that wherever the last export went. Another name can be typed over the one offered, and `.svg` is added to one typed without it. A glyph started from an export, whose name ends in that export's weight, is offered its name with the new weight in place of the old.
+
+- Every letter is a `<path>` of its own, filled black, so one can be picked out of the line where a single letter is wanted. Curves stay curves.
+- The letters keep the strip's spacing, in the glyph's own units: each a view box's width after the last, and a third of that for a space.
+- The SVG's view box is the line's, as wide as its letters and spaces and as tall as the glyph's, and its size is one pixel to the unit. Where a letter has been drawn out past its view box, the SVG's grows to hold it.
+- An export is not a save. It leaves the masters and the title's dot as they are, and it will not write over the saved glyph or the SVG the glyph was started from: the chooser says so and stays up for another name.
+
+The export is for handing on, and holds the letters' outlines and nothing else: nothing of the word, the weight or the masters. Opened in the editor it is an SVG like any other, its first letter the outline a new glyph starts from. The glyph itself, to come back to, is what Ctrl+S saves.
+
+`make test` runs the outline, blend and export tests and a headless test that drags, inserts and deletes corners, makes the apex a curve and bends it by its handles, moves the slider, watches the preview strip, types a word into it, exports its letters, and saves and reopens a glyph in the real window under Xvfb. The headless test works on copies of the fixture in a temporary folder.

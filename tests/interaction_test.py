@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Drives the real editor window under Xvfb: drags, inserts and deletes corner
 points, makes the apex a curve and bends it by its handles, moves the weight
-slider and reopens the editor with xdotool, and checks the screenshots to see
-the filled glyph follow.
+slider, exports the preview strip's letters and reopens the editor with
+xdotool, and checks the screenshots to see the filled glyph follow.
 
 Each scenario works on its own copy of the fixture in a temporary folder, and
 saves there."""
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.etree import ElementTree
 
 import gi
 
@@ -1982,12 +1983,258 @@ def test_preview_text(s):
                saved_preview(saved))
 
 
+def exported(path):
+    """An exported SVG's view box, as four numbers, and the points of each of
+    its paths in turn."""
+    root = ElementTree.parse(path).getroot()
+    paths = [path_points(path.get("d")) for path in root.iter("{http://www.w3.org/2000/svg}path")]
+    return [float(number) for number in root.get("viewBox").split()], paths
+
+
+def moved_along(points, dx):
+    return [(x + dx, y) for x, y in points]
+
+
+def close_to(points, expected, slack=1e-6):
+    return len(points) == len(expected) and all(
+        abs(a - b) <= slack for point, other in zip(points, expected) for a, b in zip(point, other)
+    )
+
+
+def test_export(s):
+    parked = (5, 5)  # a corner of the canvas, away from every handle and edge
+    saved = os.path.join(s.tmp, "glyph-A.glyph")
+    space = VIEW_W / 3  # what a space in the preview's text moves along by
+
+    def files():
+        return sorted(name for name in os.listdir(s.tmp) if not name.endswith(".png"))
+
+    def contents():
+        found = {}
+        for name in files():
+            with open(os.path.join(s.tmp, name), "rb") as file:
+                found[name] = file.read()
+        return found
+
+    def type_name(chooser, name):
+        """Types a name over whatever the chooser has for one."""
+        s.xdotool("windowfocus", "--sync", chooser)
+        s.xdotool("key", "ctrl+a")
+        s.xdotool("type", "--delay", "20", name)
+
+    def export(ask, name=None):
+        """Asks for an export, takes the name the editor offers or types
+        another over it, and returns the names of the files that it wrote."""
+        before = files()
+        ask()
+        check_true("an export asks for a file", s.focus_dialog() == "Export SVG")
+        if name:
+            type_name(s.dialogs()[0], name)
+        s.answer_dialog("Return")
+        return [name for name in files() if name not in before]
+
+    def asked(chooser):
+        """The dialog that comes up over the chooser once a name has been
+        accepted in it, or None when there is none."""
+        deadline = time.time() + 10
+        while len(s.dialogs()) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        over = [window for window in s.dialogs() if window != chooser]
+        return over[0] if len(over) == 1 else None
+
+    def answer(over, chooser, key):
+        """Presses a key in the dialog over the chooser and waits for it to
+        go, leaving the chooser or nothing."""
+        s.xdotool("windowfocus", "--sync", over)
+        s.xdotool("key", key)
+        deadline = time.time() + 10
+        while over in s.dialogs() and time.time() < deadline:
+            time.sleep(0.05)
+        s.settle()
+
+    def click_export():
+        """Clicks the Export button, at the end of the row the preview's
+        text is typed in."""
+        s.xdotool("mousemove", str(s.x + s.width - 60), str(s.text_y))
+        s.xdotool("click", "1")
+
+    # A glyph just opened: the strip sets it four times at the light master.
+    _, (fixture,) = exported(s.svg)
+    wrote = export(lambda: s.xdotool("key", "ctrl+e"))
+    check_true("Ctrl+E writes one SVG, named for the glyph and its weight", wrote == ["glyph-A-0.00.svg"], wrote)
+    view_box, letters = exported(os.path.join(s.tmp, "glyph-A-0.00.svg"))
+    check_true("its view box is the line's: four glyphs wide", view_box == [0, 0, 4 * VIEW_W, VIEW_H], view_box)
+    check_true("it has a path for each letter in the strip", len(letters) == 4, len(letters))
+    check_true("each is the light master, moved along the line",
+               all(letter == moved_along(fixture, k * VIEW_W) for k, letter in enumerate(letters)), letters)
+    check_true("an export is neither a change nor a save",
+               s.title() == "Untitled, from glyph-A.svg — glyph editor", s.title())
+    with open(s.svg, "rb") as copy, open(os.path.join(FIXTURES, "glyph-A.svg"), "rb") as fixture_file:
+        check_true("the SVG the glyph was started from is not written to", copy.read() == fixture_file.read())
+
+    # A weight in between, an edit there, and a word with a space in it.
+    s.slide(0.0)
+    s.xdotool("mousedown", "1")
+    s.slide(0.6)
+    s.xdotool("mouseup", "1")
+    s.drag((64, 18), (40, 30))  # the top-left corner
+    s.type_preview("TO A", "Return")
+    s.click(*parked)
+
+    wrote = export(click_export)
+    check_true("the Export button writes one more SVG", len(wrote) == 1 and wrote[0].endswith(".svg"), wrote)
+    check_true("the changes are still to be saved",
+               s.title() == "• Untitled, from glyph-A.svg — glyph editor", s.title())
+    check_true("and the glyph is not saved by it", "glyph-A.glyph" not in files(), files())
+
+    # The saved glyph says what was on screen: the masters and the weight.
+    s.xdotool("key", "ctrl+s")
+    check_true("the first save asks for a file", s.focus_dialog() == "Save Glyph")
+    s.answer_dialog("Return")
+    weight = saved_weight(saved)
+    light, heavy = saved_master(saved, "light"), saved_master(saved, "heavy")
+
+    def blend(t):
+        return [((1 - t) * lx + t * hx, (1 - t) * ly + t * hy) for (lx, ly), (hx, hy) in zip(light, heavy)]
+
+    check_true("the slider was left in between the masters", 0.5 < weight < 0.7, weight)
+    check_true("the export is named for the weight on screen", wrote == ["glyph-A-%.2f.svg" % weight], wrote)
+    view_box, letters = exported(os.path.join(s.tmp, wrote[0]))
+    check_true("it has a path for each letter of the word", len(letters) == 3, len(letters))
+    check_true("the first is the blend at that weight", close_to(letters[0], blend(weight)), letters[0])
+    check_true("which is neither master",
+               not close_to(letters[0], light, 0.5) and not close_to(letters[0], heavy, 0.5))
+    check_true("with the corner where it was dragged to", close_to(letters[0][1:2], [(40, 30)], 1.5), letters[0][1])
+    check_true("the second letter is a glyph's width along",
+               close_to(letters[1], moved_along(blend(weight), VIEW_W)), letters[1])
+    check_true("and the third a space further than that",
+               close_to(letters[2], moved_along(blend(weight), 2 * VIEW_W + space)), letters[2])
+    check_true("the view box is as wide as the word",
+               close_to([tuple(view_box)], [(0, 0, 3 * VIEW_W + space, VIEW_H)]), view_box)
+    first_export = wrote[0]
+
+    # What is handed on is the letters' outlines and nothing else: nothing
+    # of the word, the weight or the masters they were made from.
+    with open(os.path.join(s.tmp, first_export)) as export_file:
+        text = export_file.read()
+    root = ElementTree.fromstring(text)
+    svg = "{http://www.w3.org/2000/svg}"
+    check_true("the export is an SVG of paths and nothing else",
+               root.tag == svg + "svg" and [element.tag for element in root.iter()] == [svg + "svg"] + [svg + "path"] * 3
+               and sorted(root.attrib) == ["height", "viewBox", "width"]
+               and all(sorted(path.attrib) == ["d", "fill-rule"] for path in root)
+               and "".join(root.itertext()).strip() == "" and "<!" not in text and "<?" not in text, text)
+    with open(saved) as document:
+        kept = dict(line.rstrip("\n").split("=", 1) for line in document if "=" in line)
+    check_true("it says nothing of the word, the weight or the masters",
+               not any(kept[key] in text for key in ("preview", "weight", "light", "heavy")), text)
+
+    # The SVG the glyph was started from is not for exporting onto, whether
+    # its name is typed whole or left for .svg to be added: the chooser says
+    # so and stays up for another name.
+    before = contents()
+    s.xdotool("key", "ctrl+e")
+    s.focus_dialog()
+    chooser = s.dialogs()[0]
+    for name in ("glyph-A.svg", "glyph-A"):
+        type_name(chooser, name)
+        s.xdotool("key", "Return")
+        refusal = asked(chooser)
+        check_true("an export named %s is refused with a message" % name, refusal is not None, s.dialogs())
+        if refusal:
+            # Return, which would go ahead if this were the question whether
+            # to replace the file.
+            answer(refusal, chooser, "Return")
+        check_true("the chooser stays up for another name", s.dialogs() == [chooser], s.dialogs())
+        check_true("and nothing is written", contents() == before, files())
+
+    # A name that ends as the saved glyph's does is a name like any other.
+    type_name(chooser, "glyph-A.glyph")
+    s.answer_dialog("Return")
+    wrote = [name for name in files() if name not in before]
+    check_true("an export's name always ends in .svg", wrote == ["glyph-A.glyph.svg"], wrote)
+    check_true("the saved glyph is not written by an export",
+               contents()["glyph-A.glyph"] == before["glyph-A.glyph"])
+    check_true("the glyph is still saved", s.title() == "glyph-A.glyph — glyph editor", s.title())
+
+    # Backing out of the chooser exports nothing.
+    before = contents()
+    s.xdotool("key", "ctrl+e")
+    s.focus_dialog()
+    s.answer_dialog("Escape")
+    check_true("backing out of the chooser exports nothing", s.dialogs() == [] and contents() == before, files())
+
+    # A saved glyph's exports are named for its file, and follow the slider.
+    s.type_weight("0.25")
+    wrote = export(lambda: s.xdotool("key", "ctrl+e"))
+    check_true("an export of a saved glyph is named for it and its weight", wrote == ["glyph-A-0.25.svg"], wrote)
+    _, letters = exported(os.path.join(s.tmp, "glyph-A-0.25.svg"))
+    check_true("and is the blend at the weight typed",
+               len(letters) == 3 and close_to(letters[0], blend(0.25)), letters[:1])
+    check_true("the weight typed is still to be saved", s.title() == "• glyph-A.glyph — glyph editor", s.title())
+
+    # The name offered is only offered: another typed over it is the one the
+    # export takes, with .svg added if it was left off.
+    before = contents()
+    wrote = export(lambda: s.xdotool("key", "ctrl+e"), "quarter")
+    check_true("a name typed over the one offered is the name the export takes", wrote == ["quarter.svg"], wrote)
+    check_true("which is the same export under another name",
+               contents()["quarter.svg"] == before["glyph-A-0.25.svg"])
+    # The next export is offered the weight's name again, not the one typed.
+    before = contents()
+    s.xdotool("key", "ctrl+e")
+    s.focus_dialog()
+    chooser = s.dialogs()[0]
+    s.xdotool("key", "Return")
+    question = asked(chooser)
+    check_true("the next export is offered the weight's name again, and asks before replacing that file",
+               question is not None, s.dialogs())
+    answer(question, chooser, "Return")
+    deadline = time.time() + 10
+    while s.dialogs() and time.time() < deadline:
+        time.sleep(0.05)
+    check_true("which it then writes, and no other", s.dialogs() == [] and contents() == before, files())
+
+    # An export is an SVG like any other to the editor too: opened, its
+    # first letter is the outline a new glyph starts from.
+    s.quit()
+    s.open(os.path.join(s.tmp, first_export))
+    check_true("an export opens as a new glyph",
+               s.title() == "Untitled, from %s — glyph editor" % first_export, s.title())
+    check_true("which starts at the light end", s.along(s.shot().knob()) < 0.02)
+    os.remove(os.path.join(s.tmp, "glyph-A-0.00.svg"))
+    wrote = export(lambda: s.xdotool("key", "ctrl+e"))
+    check_true("the weight in its name makes way for the weight on screen", wrote == ["glyph-A-0.00.svg"], wrote)
+
+    # A saved glyph can be kept under a name that ends in .svg, and that
+    # file is not for exporting onto either.
+    kept = os.path.join(s.tmp, "kept.svg")
+    shutil.copy(saved, kept)
+    s.quit()
+    s.open(kept)
+    check_true("a saved glyph opens as itself under any name", s.title() == "kept.svg — glyph editor", s.title())
+    before = contents()
+    s.xdotool("key", "ctrl+e")
+    s.focus_dialog()
+    chooser = s.dialogs()[0]
+    type_name(chooser, "kept")
+    s.xdotool("key", "Return")
+    refusal = asked(chooser)
+    check_true("an export onto the saved glyph is refused with a message", refusal is not None, s.dialogs())
+    if refusal:
+        answer(refusal, chooser, "Return")
+    check_true("the chooser stays up for another name", s.dialogs() == [chooser], s.dialogs())
+    s.xdotool("windowfocus", "--sync", chooser)
+    s.answer_dialog("Escape")
+    check_true("and the saved glyph is as it was", contents() == before, files())
+
+
 def main():
     if not os.path.exists(EDITOR):
         sys.exit("build/glyph-editor is missing; run `make` first")
     fixtures = sorted(os.listdir(FIXTURES))
     scenarios = (test_drag, test_insert, test_delete, test_curve, test_curve_round_trip, test_weight,
-                 test_number, test_save, test_heavy_only, test_end_weights, test_preview_text)
+                 test_number, test_save, test_heavy_only, test_end_weights, test_preview_text, test_export)
     # Naming scenarios on the command line runs just those.
     for scenario in [s for s in scenarios if s.__name__ in sys.argv[1:]] or scenarios:
         print("# %s" % scenario.__name__, flush=True)

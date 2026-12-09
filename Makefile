@@ -9,8 +9,8 @@ GLIB_LIBS := $(shell pkg-config --libs glib-2.0)
 
 all: build/glyph-editor
 
-MODEL := src/glyph.c src/blend.c
-HEADERS := src/glyph.h src/blend.h
+MODEL := src/glyph.c src/blend.c src/line.c
+HEADERS := src/glyph.h src/blend.h src/line.h
 
 build/glyph-editor: src/main.c $(MODEL) $(HEADERS)
 	@mkdir -p build
@@ -25,9 +25,10 @@ run: build/glyph-editor
 	./build/glyph-editor $(FILE)
 
 # The interaction test drives the real window with xdotool inside its own Xvfb.
-test: build/test_glyph build/test_blend build/glyph-editor
+test: build/test_glyph build/test_blend build/test_line build/glyph-editor
 	./build/test_glyph
 	./build/test_blend
+	./build/test_line
 	python3 tests/interaction_test.py
 
 clean:
